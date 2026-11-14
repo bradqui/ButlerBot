@@ -1,7 +1,8 @@
 """
-GameManager: leaving a session and Remove player. Before a session starts, leaving (or being removed) just takes the
-name off. Once it's under way, Leave and Remove player ask whether they played: "Played" keeps them on the played
-list (the ended card and stats), and either way they're out of its votes.
+GameManager: leaving a session, Remove player and Change host. Before a session starts, leaving (or being removed)
+just takes the name off. Once it's under way, Leave and Remove player ask whether they played: "Played" keeps them on
+the played list (the ended card and stats), and either way they're out of its votes. Remove player and Change host are
+in the card's Edit menu (the host or a game admin), which every session has.
 """
 import asyncio
 from datetime import timedelta
@@ -28,6 +29,12 @@ def press(view, label, interaction):
 
 def pick(view, uid, interaction):
     select = next(i for i in view.walk_children() if isinstance(i, discord.ui.Select))
+    interaction.data = {"values": [uid]}
+    return select.callback(interaction)
+
+
+def user_pick(view, uid, interaction):
+    select = next(i for i in view.walk_children() if isinstance(i, discord.ui.UserSelect))
     interaction.data = {"values": [uid]}
     return select.callback(interaction)
 
@@ -73,8 +80,16 @@ async def main():
     card = channel.messages[soon["message_id"]]
     for m in (alex, sam, kim):
         await gm.set_membership(guild, sid, m, True)
-    check("Remove player" in [b.label for b in card_buttons(await gm.session_card_now(guild, (await sessions())[sid]))],
-          "the card has Remove player")
+    labels = [b.label for b in card_buttons(await gm.session_card_now(guild, (await sessions())[sid]))]
+    check("Edit" in labels and "Remove player" not in labels, f"Remove player is in Edit, not on the card: {labels}")
+    i = click(brad, card)
+    await gm.on_session_button(i, "event", sid)
+    edit_menu = i.response.calls[-1][2]["view"]
+    check([b.label for b in card_buttons(edit_menu)][-2:] == ["Remove player", "Change host"]
+          and "**Host** · <@1>" in card_text(edit_menu), "the Edit menu has Remove player and Change host")
+    i = click(brad)
+    await press(edit_menu, "Remove player", i)
+    check(select_labels(i.response.calls[-1][2]["view"]) == ["Alex", "Sam", "Kim"], "Edit → Remove player: the list")
     i = click(alex, card)
     await gm.on_session_button(i, "leave", sid)
     check(i.response.calls[-1][0] == "edit" and "2" not in (await sessions())[sid]["participants"]
@@ -171,7 +186,8 @@ async def main():
     s = (await sessions())[sid]
     vote = (await gm.config.guild(guild).votes())[s["vote_id"]]
     check(vote["allowed_voters"] == ["1", "2"], f"a new vote only has the players still in: {vote['allowed_voters']}")
-    check("Remove player" in [b.label for b in card_buttons(card)], "Remove player is on the card during a vote")
+    check([b.label for b in card_buttons(card)][-2:] == ["Edit", "End session"],
+          "Edit (for Remove player) stays on the card during a vote")
     dr = next(g for g, n in vote["names"].items() if n == "Deep Rock Galactic")
     await gm.on_vote_button(click(brad, card), vote["id"], dr)
     await gm.on_vote_button(click(alex, card), vote["id"], dr)
@@ -211,6 +227,61 @@ async def main():
           f"the ended card lists who played, not who was removed without playing: {text}")
     check(ended and ended[-1]["played"] == ["4", "3"] and ended[-1]["participants"] == ["1"],
           "the stats get who played and left")
+
+    # ================= Change host =================
+    # (Menus are opened without the card message: the harness's edit_original_response would edit the card.)
+    dana = guild.add(5, "Dana", admin=True)   # a game admin
+    movie = await gm.post_session(guild, channel, alex, "Movie night", None)   # no set time; Alex hosts
+    sid = movie["id"]
+    card = channel.messages[movie["message_id"]]
+    await gm.set_membership(guild, sid, sam, True)
+    check("Edit" in [b.label for b in card_buttons(card)], "a session with no set time has Edit too")
+    i = click(alex)
+    await gm.on_session_button(i, "event", sid)
+    menu = i.response.calls[-1][2]["view"]
+    check([b.label for b in card_buttons(menu)] == ["Remove player", "Change host"] and "**Host** · <@2>" in card_text(menu)
+          and "Reminders" not in card_text(menu), f"no set time: just the people: {card_text(menu)}")
+    j = click(alex)
+    await press(menu, "Change host", j)
+    host_view = j.response.calls[-1][2]["view"]
+    check(j.response.calls[-1][2].get("ephemeral") and "Who should host **Movie night**?" in card_text(host_view)
+          and "the old host stays in as a player" in card_text(host_view), card_text(host_view))
+    k = click(alex)
+    await user_pick(host_view, "4", k)   # Kim hasn't joined
+    s = (await sessions())[sid]
+    check(s["host_id"] == "4" and s["participants"] == ["4", "2", "3"], f"Kim hosts, first in the list: {s['participants']}")
+    check("✅ **Kim** is hosting **Movie night** now." in card_text(k.response.calls[-1][1]["view"]), "says so")
+    ping = channel.sent[-1]
+    check(ping.content.startswith("🎮 <@4> you're hosting **Movie night** now: https://discord.com/channels/")
+          and ping.id in s["pings"], f"the new host gets a ping line: {ping.content}")
+    check("<@4> (host), <@2>, <@3>" in card_text(card), f"the card shows the new host: {card_text(card)}")
+    check("**Host** · <@4>" in card_text(menu), "the open Edit menu follows")
+
+    i = click(alex)
+    await press(menu, "Change host", i)
+    check(i.response.calls[-1][1].startswith("🔒"), "the old host can't change it any more")
+    i = click(alex)
+    await gm.on_session_button(i, "event", sid)
+    check(i.response.calls[-1][1].startswith("🔒"), "or open Edit")
+
+    # The host is sick: a game admin hands it on.
+    i = click(dana)
+    await gm.on_session_button(i, "event", sid)
+    j = click(dana)
+    await press(i.response.calls[-1][2]["view"], "Change host", j)
+    await user_pick(j.response.calls[-1][2]["view"], "3", click(dana))
+    check((await sessions())[sid]["host_id"] == "3" and channel.sent[-1].content.startswith("🎮 <@3> you're hosting"),
+          "a game admin can change the host")
+    sent = len(channel.sent)
+    line = await gm.change_host(guild, sid, dana, by=dana)
+    check(line.startswith("✅ You're hosting **Movie night** now.") and len(channel.sent) == sent,
+          "taking it yourself: no ping")
+    check((await gm.change_host(guild, sid, dana, by=dana)) == "⚠️ You're already the host.", "already the host")
+    bot_member = guild.add(6, "Robo")
+    bot_member.bot = True
+    check((await gm.change_host(guild, sid, bot_member, by=dana)).startswith("❌ A bot can't host"), "not a bot")
+    view = gm_mod.HostView(gm, 1, {"id": "x", "title": "Friday games", "recurring_id": "r1"})
+    check("Just this one; the next ones keep their usual host." in card_text(view), "repeating: only this one")
 
     # ================= the leave command asks too =================
     live = await gm.post_session(guild, channel, brad, "Late game", None)

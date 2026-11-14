@@ -63,7 +63,9 @@ These are short for the `!games …` versions (`!games session`, `!games join`, 
 - Rejoining puts you back in as a player.
 
 {: .staff }
-> **Remove player** (the host or a game admin) is for someone who dropped without pressing Leave. Pick who from the private menu. Before the start that removes them right away; once it's under way you're asked whether they played, the same as Leave. The host can't be removed: end the session instead.
+> **Hosts and game admins** have an **✏️ Edit** button on every session card. Its private menu has two buttons for the people in it:
+> - **Remove player** is for someone who dropped without pressing Leave. Pick who. Before the start that removes them right away; once it's under way you're asked whether they played, the same as Leave. The host can't be removed.
+> - **Change host** hands the session to someone else, for a night the host can't make. Pick anyone in the server: they join if they hadn't, get a ping, and can then start the vote, edit and end it. The old host stays in as a player (Leave or Remove player takes them off). On a weekly or monthly session it changes just that one night. A game admin can do it too, say when the host is ill.
 
 **When chatter buries the card:**
 - The card moves itself to the bottom of the channel for each reminder, the start and a vote, and pings players there instead of in a separate line. It only moves once it has 10 or more messages below it.
@@ -86,7 +88,7 @@ These are short for the `!games …` versions (`!games session`, `!games join`, 
     ```
   - Asking the AI works too: "`!ai` set up a weekly session on Fridays at 9pm in #Raid Voice, banner attached". Attach the image to that message and mention the channel with `#`.
 - **The banner shows on the session card too,** full width across the top, the same picture as the event.
-- **Change them later** with the session card's **✏️ Edit** button (host or game admin). It opens a private menu showing everything about the session, with a short form for each part: **Title & time**, **Event details** (description, length, voice channel, banner), **Game**, **Reminders** and **Replaces**. You don't need Discord's Manage Events permission for this.
+- **Change them later** with the session card's **✏️ Edit** button (host or game admin). It opens a private menu showing everything about the session, with a short form for each part: **Title & time**, **Event details** (description, length, voice channel, banner), **Game**, **Reminders** and **Replaces**, plus **Remove player** and **Change host**. You don't need Discord's Manage Events permission for this. (A session started without a time has just the last two.)
 - **No banner handy?** **Draw banner** in the same menu has Gemini paint one from the title and the game, plus an idea if you give one ("a space battle at dusk"). It goes on the event and the card; draw again if you don't like it.
 - **Repeating sessions:** each week's session is its own event (not one repeating Discord event, so each week has its own Interested list, card and details). Details set when you create it are used every time. In the **Edit** forms, tick **Also use for future sessions** to change every one from then on; otherwise only that one changes.
 - **Edited the event in Discord instead?** That works too: a new time, name or voice channel carries over to the session card and its reminders, and cancelling the event ends the session. It only changes that one week's session.

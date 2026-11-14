@@ -1081,7 +1081,7 @@ class SessionButton(discord.ui.DynamicItem[discord.ui.Button],
     LOOKS = {   # one main action (Join); everything else grey
         "join": ("Join", "➕", discord.ButtonStyle.primary),
         "leave": ("Leave", "➖", discord.ButtonStyle.secondary),
-        "remove": ("Remove player", "🚪", discord.ButtonStyle.secondary),   # host or game admin
+        "remove": ("Remove player", "🚪", discord.ButtonStyle.secondary),   # only on cards posted before 2026-11-14
         "vote": ("Start vote", "🗳️", discord.ButtonStyle.secondary),
         "cal": ("Add to calendar", "🗓️", discord.ButtonStyle.secondary),
         "event": ("Edit", "✏️", discord.ButtonStyle.secondary),   # (the ID says "event": it began as Edit event)
@@ -1211,12 +1211,12 @@ class DealSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"gm:deal:(
 def session_buttons(sid: str, scheduled: bool = False, *, vote: bool = True,
                     plan: bool = False) -> List[discord.ui.Item]:
     """
-    Join, Leave, Start vote (not when the game is set ahead), Add to calendar and Edit (scheduled sessions: an .ics
-    file, and their settings and Discord event), Plan next (special nights from a schedule), Remove player and End
-    session (host or game admin).
+    Join, Leave, Start vote (not when the game is set ahead), Add to calendar (scheduled sessions: an .ics file),
+    Edit (host or game admin: settings, Remove player and Change host), Plan next (special nights from a schedule)
+    and End session (host or game admin).
     """
-    actions = ["join", "leave"] + (["vote"] if vote else []) + (["cal", "event"] if scheduled else [])
-    actions += (["plan"] if plan else []) + ["remove", "end"]
+    actions = ["join", "leave"] + (["vote"] if vote else []) + (["cal"] if scheduled else []) + ["event"]
+    actions += (["plan"] if plan else []) + ["end"]
     return [SessionButton(action, sid) for action in actions]
 
 
@@ -1843,7 +1843,9 @@ def clock_text(when: datetime, tz: tzinfo) -> str:
 class SessionEditMenu(OwnerOnlyCard):
     """
     The card's Edit button: everything about a session in one private card (its settings and Discord event),
-    with a short form for each group. On a repeating session each form can also change future ones.
+    with a short form for each group, plus the people: Remove player and Change host. On a repeating session each
+    form can also change future ones. A session with no set time has no event or reminders, so it only gets the
+    people buttons.
     """
 
     expired_note = "Expired. Press Edit on the card again."
@@ -1859,9 +1861,14 @@ class SessionEditMenu(OwnerOnlyCard):
     def build(self) -> discord.ui.Container:
         s, event = self.session, self.session.get("event") or {}
         starts = parse_iso(s.get("starts_at"))
-        rows = [
-            ("Title", s["title"]),
-            ("Starts", stamp(starts) if starts else "No set time"),
+        people = [make_button("Remove player", self._remove), make_button("Change host", self._host)]
+        rows = [("Title", s["title"]), ("Host", f"<@{s['host_id']}>"),
+                ("Starts", stamp(starts) if starts else "No set time")]
+        if not starts:
+            return ui.card(self.note, ui.settings_text(rows), ui.SEPARATOR, people,
+                           title=f"🎮 {ui.truncate(s['title'], 80)} settings", color=ui.BRAND,
+                           footer="Changes show on the card")
+        rows += [
             ("Repeats", s.get("repeat") or "No"),
             ("Game", s["game"]["name"] if s.get("game") else "Picked by vote"),
             ("Reminders", leads_text(session_leads(s))),
@@ -1879,7 +1886,7 @@ class SessionEditMenu(OwnerOnlyCard):
             [make_button("Draw banner", self._open(BannerModal))]
         footer = ("Each form can also change future sessions · " if self.schedule else "") + \
             "Changes show on the card and the Discord event"
-        return ui.card(self.note, ui.settings_text(rows), ui.SEPARATOR, buttons, more,
+        return ui.card(self.note, ui.settings_text(rows), ui.SEPARATOR, buttons, more, people,
                        title=f"🎮 {ui.truncate(s['title'], 80)} settings", color=ui.BRAND, footer=footer)
 
     async def saved(self, interaction: discord.Interaction, line: str):
@@ -1914,6 +1921,74 @@ class SessionEditMenu(OwnerOnlyCard):
 
     async def _plan(self, interaction: discord.Interaction):
         await self.cog.open_plan_next(interaction, self.session)
+
+    async def _current(self, interaction: discord.Interaction) -> Optional[dict]:
+        """The session as saved now, if this person may still change it (the host may have changed); else says why."""
+        session, problem = await self.cog._editable(interaction.guild, interaction.user, self.sid)
+        if session is None:
+            await ui.respond(interaction, problem)
+        return session
+
+    async def _remove(self, interaction: discord.Interaction):
+        session = await self._current(interaction)
+        if session is not None:
+            await self.cog.open_remove_menu(interaction, session)
+
+    async def _host(self, interaction: discord.Interaction):
+        session = await self._current(interaction)
+        if session is not None:
+            view = HostView(self.cog, interaction.user.id, session, menu=self)
+            await self.cog.send_card(interaction, view, ephemeral=True)
+            view.message = interaction
+
+    async def refresh(self, guild: discord.Guild):
+        """Redraw after a change made from another private message (Change host). Best effort."""
+        self.session = (await self.cog.config.guild(guild).play_sessions()).get(self.sid, self.session)
+        self.redraw()
+        if isinstance(self.message, discord.Interaction):
+            try:
+                await self.message.edit_original_response(view=self, allowed_mentions=NO_PING)
+            except discord.HTTPException:
+                pass
+
+
+class HostView(OwnerOnlyCard):
+    """
+    Change host, from the Edit menu: pick anyone in the server to host this one session (a repeating session's later
+    nights keep their usual host). The host or a game admin opens it, so a sick host's night can still be handed on.
+    """
+
+    expired_note = "Expired. The host didn't change."
+    TITLE = "🎮 Change host"
+
+    def __init__(self, cog: "GameManager", user_id: int, session: dict, menu: Optional[SessionEditMenu] = None):
+        super().__init__(user_id, timeout=LIST_PRIVATE_TIMEOUT)
+        self.cog, self.sid, self.menu = cog, session["id"], menu
+        title = discord.utils.escape_markdown(session["title"])
+        select = discord.ui.UserSelect(placeholder="Pick the new host")
+        select.callback = self._picked
+        detail = ("Just this one; the next ones keep their usual host. " if session.get("recurring_id") else "") + \
+            "They join it if they haven't, and the old host stays in as a player."
+        self.add_item(ui.card(ui.two_line(f"Who should host **{title}**?", detail), [select],
+                              [make_button("Cancel", self._cancel)], title=self.TITLE, color=ui.BRAND))
+
+    async def _picked(self, interaction: discord.Interaction):
+        values = (getattr(interaction, "data", None) or {}).get("values") or []
+        member = interaction.guild.get_member(int(values[0])) if values and str(values[0]).isdigit() else None
+        if member is None:
+            return await ui.respond(interaction, ui.line(ui.ASK, "I can't find that member.",
+                                                         hint="Pick someone who's in the server."))
+        self.stop()
+        await interaction.response.defer()
+        line = await self.cog.change_host(interaction.guild, self.sid, member, by=interaction.user)
+        await interaction.edit_original_response(view=final_card(line, title=self.TITLE), allowed_mentions=NO_PING)
+        if self.menu is not None:
+            await self.menu.refresh(interaction.guild)
+
+    async def _cancel(self, interaction: discord.Interaction):
+        self.stop()
+        await interaction.response.edit_message(view=final_card("The host didn't change.", title=self.TITLE),
+                                                allowed_mentions=NO_PING)
 
 
 class ReplaceAskView(OwnerOnlyCard):
@@ -4144,7 +4219,7 @@ class GameManager(commands.Cog):
         if vote is not None and vote.get("in_card") and not ended:   # voting: the options are in this card
             # How to vote is in the private reply to a vote button, so the card stays short and has no footer.
             return ui.CardView(ui.card(*blocks, ui.SEPARATOR, self.vote_status(vote, guild), vote_buttons(vote),
-                                       ui.SEPARATOR, [SessionButton("remove", session["id"]),   # someone dropped
+                                       ui.SEPARATOR, [SessionButton("event", session["id"]),   # Remove player
                                                       SessionButton("end", session["id"])],
                                        title=title, color=ui.ATTENTION, banner=banner))
 
@@ -4618,9 +4693,6 @@ class GameManager(commands.Cog):
 
     async def open_edit_menu(self, interaction: discord.Interaction, session: dict):
         """The card's Edit button: the host (or a game admin) gets every setting of the session, privately."""
-        if not parse_iso(session.get("starts_at")):
-            return await ui.respond(interaction, ui.line(ui.WARN, "Only a session with a start time can be edited.",
-                                                         hint="Start one with a time to set reminders and an event."))
         schedule = None
         if session.get("recurring_id"):
             schedule = (await self.config.guild(interaction.guild).recurring()).get(session["recurring_id"])
@@ -5479,6 +5551,49 @@ class GameManager(commands.Cog):
         view = LeaveView(self, interaction.user.id, session, players=players)
         await self.send_card(interaction, view, ephemeral=True)
         view.message = interaction
+
+    async def change_host(self, guild: discord.Guild, sid: str, member: discord.Member, *,
+                          by: discord.Member) -> str:
+        """
+        Hand one session to another host (Change host in the Edit menu; `by` is its host or a game admin). The new
+        host gets its Edit menu, Start vote and End session, and joins it first in the list if they hadn't joined;
+        the old host stays in as a player. Only this session: a schedule's later sessions keep the schedule's host.
+        The card and Discord event ("Hosted by …") follow, and the new host gets a ping line linking to the card
+        unless they made the change themselves. Returns a line for `by`.
+        """
+        if member.bot:
+            return ui.line(ui.FAIL, "A bot can't host a session.", hint="Pick a person.")
+        session, problem = await self._editable(guild, by, sid)
+        if session is None:
+            return problem
+        uid, yours = str(member.id), member.id == by.id
+        async with self.config.guild(guild).play_sessions() as sessions:
+            saved = sessions.get(sid)
+            if saved is None:
+                return "⚠️ This session has ended."
+            if saved["host_id"] == uid:
+                return "⚠️ You're already the host." if yours else "⚠️ They're already the host."
+            saved["host_id"] = uid
+            players = saved["participants"]
+            if uid in players:
+                players.remove(uid)
+            players.insert(0, uid)
+            if uid in (saved.get("played") or []):
+                saved["played"].remove(uid)
+            session = dict(saved)
+        await self.refresh_session_message(guild, session)
+        if session.get("event_id"):
+            await self.push_event(guild, session)
+        title = discord.utils.escape_markdown(session["title"])
+        if yours:
+            return ui.line(ui.DONE, f"You're hosting **{title}** now.")
+        if session.get("message_id"):
+            ping = await self._ping(guild, session["channel_id"], "🎮", [uid], f"you're hosting **{title}** now",
+                                    self.session_link(guild, session))
+            await self._update_session(guild, session, {}, [ping])   # deleted when the session ends
+        name = discord.utils.escape_markdown(member.display_name)
+        return ui.line(ui.DONE, f"**{name}** is hosting **{title}** now.",
+                       hint="The old host is still in as a player; Remove player takes them off.")
 
     async def pick_session(self, target: Target, name: Optional[str], verb: str, *,
                            this_channel: bool = False) -> Optional[dict]:

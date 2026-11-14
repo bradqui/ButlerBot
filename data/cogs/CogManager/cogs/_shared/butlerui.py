@@ -252,6 +252,11 @@ def card(*parts, title: Optional[str] = None, color: discord.Color = BRAND, foot
     return discord.ui.Container(*items, accent_color=color)
 
 
+# Every kind of select menu (a user or channel picker too) gets a row of its own.
+SELECTS = (discord.ui.Select, discord.ui.UserSelect, discord.ui.RoleSelect, discord.ui.MentionableSelect,
+           discord.ui.ChannelSelect)
+
+
 def action_rows(items) -> List[discord.ui.ActionRow]:
     """Buttons five to a row; each select menu on its own row."""
     rows: List[discord.ui.ActionRow] = []
@@ -260,7 +265,7 @@ def action_rows(items) -> List[discord.ui.ActionRow]:
         if item is None:
             continue
         inner = getattr(item, "item", item)   # a DynamicItem wraps its button
-        if isinstance(inner, discord.ui.Select) or isinstance(item, discord.ui.Select):
+        if isinstance(inner, SELECTS) or isinstance(item, SELECTS):
             if current:
                 rows.append(discord.ui.ActionRow(*current))
                 current = []

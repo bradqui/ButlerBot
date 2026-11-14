@@ -2,6 +2,9 @@
 # Everything else under data/ is runtime state (bot token, API keys, user/server
 # data in settings.json, logs, the Linux venv, pip libs, third-party cog repos).
 
+# Editor extensions' caches (the Salesforce extension recreates .sf/)
+/.sf/
+
 /data/*
 
 !/data/cogs/

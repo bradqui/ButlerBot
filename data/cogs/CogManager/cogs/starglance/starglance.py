@@ -807,13 +807,14 @@ class Starglance(commands.Cog):
     async def _http_json(self, url: str, params: Optional[dict] = None):
         """
         A GitHub API read. The token (when set) is only for higher rate limits here: if GitHub refuses it for a read
-        (a typo, an expired token, or an endpoint that doesn't take fine-grained tokens), the read is tried again
+        (a typo, an expired token, or an endpoint that doesn't take fine-grained tokens: 401, 403 or 422), it's tried again
         without it, so docs, code and issue lookups keep working. Filing still needs a working token.
         """
         headers = await self._github_headers()
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
             async with session.get(url, params=params, headers=headers) as resp:
-                if resp.status in (401, 403) and "Authorization" in headers:
+                # 422: the search API's answer when a fine-grained token "can't see" what the query names
+                if resp.status in (401, 403, 422) and "Authorization" in headers:
                     self.token_problem = f"GitHub refused the token for reading ({resp.status})"
                     log.warning("GitHub refused the token for %s (%s); trying without it", url, resp.status)
                 else:

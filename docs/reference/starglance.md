@@ -12,6 +12,53 @@ Starglance help: the AI knows Starglance's docs and code, and help channels get 
 For a task-by-task guide, see [AI chat and images]({{ '/ai/' | relative_url }}).
 
 {% raw %}
+<a id="fleet"></a>
+### !fleet
+
+`!fleet`
+
+**Who:** everyone
+
+Who's on in your org's Starglance fleet right now.
+
+<a id="fleet-invite"></a>
+### !fleet invite
+
+`!fleet invite [member]`
+
+**Who:** admins, or anyone with the manage guild permission
+
+DM someone (or yourself) a single-use invite to the fleet, good for 7 days.
+
+<a id="fleet-link"></a>
+### !fleet link
+
+`!fleet link <member>`
+
+**Who:** everyone
+
+Tell the bot which fleet member you are, so op pings and cards find you. Give your name on the fleet page,
+or your member id (the part after #m= when you open yourself there). Signing in to the fleet page with
+Discord usually does this for you.
+
+<a id="fleet-unlink"></a>
+### !fleet unlink
+
+`!fleet unlink`
+
+**Who:** everyone
+
+Forget which fleet member you said you are.
+
+<a id="ops"></a>
+### !ops
+
+`!ops`
+
+**Who:** everyone
+
+Your org's upcoming and running Starglance ops, with links to sign up.
+
 <a id="starglance"></a>
 ### !starglance
 
@@ -29,6 +76,60 @@ Starglance help: what the AI knows about Starglance, and the help channels it an
 **Who:** admins, or anyone with the manage guild permission
 
 Turn the AI's Starglance knowledge (docs, code and GitHub issues) on or off in this server.
+
+<a id="starglance-hub"></a>
+### !starglance hub
+
+`!starglance hub`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Connect this server to your org's Starglance hub: op cards, reminders, `!fleet` and fleet alerts.
+
+<a id="starglance-hub-alerts"></a>
+### !starglance hub alerts
+
+`!starglance hub alerts [channel]`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Where fleet alerts go: someone downed, or a ship lost (leave the channel out to turn them off).
+
+<a id="starglance-hub-connect"></a>
+### !starglance hub connect
+
+`!starglance hub connect`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Connect a hub: opens a private form for its address and an API key (the key never shows in chat).
+
+<a id="starglance-hub-disconnect"></a>
+### !starglance hub disconnect
+
+`!starglance hub disconnect`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Disconnect the hub and forget its API key.
+
+<a id="starglance-hub-ops"></a>
+### !starglance hub ops
+
+`!starglance hub ops [channel]`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Where op cards go (leave the channel out to stop posting them).
+
+<a id="starglance-hub-role"></a>
+### !starglance hub role
+
+`!starglance hub role [role]`
+
+**Who:** admins, or anyone with the manage guild permission
+
+The role pinged 30 minutes before an op starts (leave it out to ping nobody then).
 
 <a id="starglance-support"></a>
 ### !starglance support

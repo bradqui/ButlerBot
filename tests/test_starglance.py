@@ -244,6 +244,7 @@ async def main():
     sg = sg_mod.Starglance(bot)
     await bot.add_cog(sg)
     sg.refresh_loop.cancel()
+    sg.ops_loop.cancel()
     gh = {"releases": [{"tag_name": "v1.3.0", "published_at": "2026-12-01T10:00:00Z", "html_url": "r130"},
                        {"tag_name": "v1.2.4", "published_at": "2026-11-20T10:00:00Z"},
                        {"tag_name": "v1.2.0-draft", "draft": True},
@@ -341,6 +342,12 @@ async def main():
     await sg.set_ai(guild, True)
     check({"starglance_docs", "starglance_code", "starglance_issues"} <= set(cc._lookup_tools(guild))
           and "starglance_docs" not in cc._lookup_tools(other), "only in servers that switch it on")
+    sg2 = sg_mod.Starglance(bot)
+    sg2.config = sg.config
+    await sg2.cog_load()
+    sg2.refresh_loop.cancel()
+    sg2.ops_loop.cancel()
+    check(sg2.ai_on(guild) and not sg2.ai_on(other), "switched on stays on after a reload")
     prompt = await cc._system_prompt(guild, False, False, lookups=True)
     check("Starglance:" in prompt and "1.3.1 (the latest, released 2026-12-03)" in prompt
           and "- faq: FAQ and troubleshooting; It says \"Waiting for Star Citizen\" · My antivirus flagged it" in prompt
@@ -376,7 +383,7 @@ async def main():
     await sg.set_ai(guild, False)
     line = await sg.set_support(guild, forum, True)
     check(line.startswith("✅ <#600> is a help channel. Each post there gets an answer.")
-          and "turned it on" in line and guild.id in sg._enabled, line)
+          and "turned it on" in line and sg.ai_on(guild), line)
     check((await sg.set_support(guild, forum, True)).startswith("⚠️"), "already a help channel")
     check((await sg.set_support(guild, guild.channel, True)).startswith("❌"), "only forums and text channels")
     await sg.config.guild(guild).human_role.set(55)

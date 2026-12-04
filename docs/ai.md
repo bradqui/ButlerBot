@@ -73,6 +73,19 @@ In servers that switch it on, the AI chat is an expert on [Starglance](https://w
   - **Ask a human** pings the server's support team. After that, ButlerBot only answers there when someone @mentions it.
 - Never post invite links, API keys, tokens or your hub's address. ButlerBot will ask you to delete them.
 
+### Your org's fleet and ops
+
+A server can be connected to its org's Starglance hub (the fleet page). Then:
+
+- **Op cards:** each op posted on the fleet page gets a card in the server's ops channel. It shows the time, who leads, who's going and the places still open, and it updates as people sign up, when the op starts, and when it ends (with how it went). **Open on the fleet page** is where you sign up.
+- **Reminders:** 30 minutes before an op, the server's ops role is pinged. When it starts, the people going are pinged.
+- `!fleet` (or `/fleet`, just for you) shows who's on right now: their ship and seat, where they're heading, their mission and wing. `!ops` lists the upcoming and running ops.
+- **Ask the AI:** "who's flying right now?" or "what ops are coming up this week?" work in `!ai` and `!butler`.
+- **Pings find you** when you sign in to the fleet page with Discord, or when your fleet name matches your Discord name. Otherwise, `!fleet link <your fleet name>` tells ButlerBot who you are, and `!fleet unlink` undoes it.
+
+{: .staff }
+> **Connecting a hub** (admins): make an API key on the fleet page (your name → Admin → Integrations) with the **read** scope, plus **invites** if you want `!fleet invite`. Then `!starglance hub connect` opens a private form for the hub's address and the key; the key never shows in chat. `!starglance hub ops #channel` picks where op cards go, `!starglance hub role @Role` who hears about ops 30 minutes before, and `!starglance hub alerts #channel` turns on short alerts when someone's downed or loses a ship (off by default). `!fleet invite @member` DMs someone a single-use invite that lasts 7 days. `!starglance hub disconnect` forgets the key. For `/fleet`, the bot owner runs `!slash enable fleet` and `!slash sync`.
+
 {: .staff }
 > **Setting it up** (admins, `!starglance`): `!starglance support add #help` makes a forum or text channel a help channel (and turns Starglance knowledge on), `!starglance support role @Support` sets who **Ask a human** pings, and `!starglance ai on|off` switches the knowledge itself. In a forum, a tag called **Solved** is added when a post is solved. ButlerBot needs Send Messages in Threads (and Create Public Threads for a text channel). It checks GitHub hourly for new Starglance releases.
 

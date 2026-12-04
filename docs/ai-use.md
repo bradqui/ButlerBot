@@ -18,7 +18,7 @@ These run only when someone uses them. The text goes to Anthropic's Claude, and 
 |---|---|---|
 | `!ai` (also `!chat`, `!ask`, `!g`), `!aithread`, `!butler` (also `!guide`) | The [AI chat]({{ '/ai/' | relative_url }}) | That conversation, and any files attached to it |
 | @mentioning ButlerBot, or replying to one of its messages | Goes to the AI chat too | Your message, and the one you replied to |
-| Starglance help channels, and questions about Starglance where that's on | Answers from Starglance's docs and source code, and checks its GitHub issues | That thread's conversation and any files attached (logs, problem-report zips), plus what it looked up (Starglance's public docs, code and issues) |
+| Starglance help channels, and questions about Starglance where that's on | Answers from Starglance's docs and source code, and checks its GitHub issues | That thread's conversation and any files attached (logs, problem-report zips), plus what it looked up (Starglance's public docs, code and issues; in a server connected to its org's hub, who's on the fleet and its ops) |
 | `!draw`, `!draw edit` | Makes a picture | Your description |
 | **Draw banner** (a session's Edit menu) | Paints the event's banner | The session's title and game, and your idea if you give one (to Gemini) |
 | `!catchup`, `/catchup` | Sums up what you missed | The channel's messages since you last spoke (up to 400) |

@@ -2,7 +2,8 @@
 Starglance cog for Red-DiscordBot: ButlerBot as the product expert for Starglance, an open-source Star Citizen
 companion app (https://www.starglance.app, source at github.com/bradqui/starglance).
 
-Support (2026-12-04). In servers that switch it on (`[p]starglance ai on`), the AI chat gets three lookups:
+Support (2026-12-04). In servers that switch it on (`[p]starglance ai on`), the AI chat gets three lookups, so
+`[p]ai`, `[p]butler` and @mentions there answer Starglance questions:
 - starglance_docs: the docs site's pages, the README, the changelog and the hub API reference, by page or keyword.
   A map of the pages goes into the AI's system prompt (`guide_prompt_lines`), so it can pick pages by name.
 - starglance_code: the source code at the latest releases and main (search, read numbered lines, list a folder), so
@@ -15,9 +16,18 @@ unpacked under this cog's data folder. Docs are read from main, since the site i
 Help channels (`[p]starglance support add`): in a forum each post is answered; in a text channel each new message gets
 its own thread. The asker's follow-ups are answered without an @mention (the Claude cog's `guide_claims_message` hook).
 The first answer carries Solved and Ask a human buttons; after Ask a human the bot only answers @mentions there.
+
+Hub link (2026-12-04). A server can connect its org's Starglance hub (`[p]starglance hub connect`: the address and an
+API key with the read scope, plus invites for `[p]fleet invite`). ButlerBot follows the hub's event stream and:
+- posts one card per op in the ops channel, updated as it changes (signups, open places, live, ended with the
+  after-action totals); a ping line for the ops role 30 minutes before, and one for the players when it starts;
+- posts short alerts (downed, ship lost) in an alerts channel, if one is set;
+- answers `[p]fleet` / `/fleet` (who's on) and `[p]ops`, and gives the AI chat starglance_fleet and starglance_ops.
+The hub client and the card helpers are in hub.py.
 """
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import logging
@@ -29,6 +39,7 @@ import sys
 import tarfile
 import time
 import unicodedata
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -38,7 +49,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import aiohttp
 import discord
 from discord.ext import tasks
-from redbot.core import Config, checks, commands
+from redbot.core import Config, app_commands, checks, commands
 from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 
@@ -56,7 +67,16 @@ def _load_butlerui():
     return module
 
 
+def _load_hub():
+    """hub.py, next to this file (loaded by path, like butlerui, so the tests can load it the same way)."""
+    spec = importlib.util.spec_from_file_location("starglance_hub_link", Path(__file__).resolve().parent / "hub.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 ui = _load_butlerui()
+hublib = _load_hub()
 log = logging.getLogger("red.starglance")
 
 
@@ -107,6 +127,39 @@ STOPWORDS = {"the", "a", "an", "and", "or", "of", "to", "in", "on", "it", "is", 
              "why", "when", "can", "for", "with", "not", "be", "this", "that", "me", "you", "are", "at", "from"}
 
 HUMAN_NOTE = "Staff will take a look."
+
+# Hub link
+FRESH_MS = 10 * 60 * 1000         # older events (caught up after a restart) update cards but never ping
+FLEET_CACHE_SECONDS = 60
+OPS_POLL_MINUTES = 5              # signups have no events: cards of open ops are redrawn this often
+OP_KEEP_DAYS = 14                 # finished ops' card records are forgotten after this
+ALERT_GAP_SECONDS = 120           # the same alert about the same person, at most this often
+HUB_RETRY_SECONDS = 1800          # after the hub refuses the key
+FLEET_TOOL = {
+    "name": "starglance_fleet",
+    "description": (
+        "This server's Starglance fleet right now: who's on, in which ship and seat, where, on which mission and in "
+        "which wing. With `member`, that member even if they're offline (with when they were last seen)."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {"member": {"type": "string", "description": "A member's name or in-game handle."}},
+        "additionalProperties": False,
+    },
+}
+OPS_TOOL = {
+    "name": "starglance_ops",
+    "description": (
+        "This server's Starglance ops (planned group play on the fleet page): posted and live ones with their time, "
+        "commander, who's going and open places; with include_ended, recent ended and cancelled ones and how "
+        "they went. Each has a link to sign up on the fleet page."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {"include_ended": {"type": "boolean"}},
+        "additionalProperties": False,
+    },
+}
 THREAD_KEEP_DAYS = 60             # help threads' state (owner, solved, handed to a person) is forgotten after this
 
 DOCS_TOOL = {
@@ -542,30 +595,46 @@ class Starglance(commands.Cog):
     def __init__(self, bot: Red):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=6203948175, force_registration=True)
-        self.config.register_guild(ai=False, support_channels=[], human_role=None, threads={})
+        self.config.register_guild(ai=False, support_channels=[], human_role=None, threads={},
+                                   hub={}, hub_error=None, hub_last_t=0, hub_links={}, hub_ops={},
+                                   ops_channel=None, ops_role=None, alerts_channel=None)
         self.root = cog_data_path(self) / "source"
         self.index: dict = {}                   # what's on disk: {"releases": [...], "main": {...}, "checked": iso}
         self.docs: Dict[str, Page] = {}
         self._trees: Dict[str, Snapshot] = {}
-        self._enabled: Set[int] = set()
+        self._on: Set[int] = set()       # servers that switched Starglance knowledge on (it's off by default)
         self._support: Dict[int, Set[int]] = {}
         self._refresh_lock = asyncio.Lock()
         self._issue_cache: Dict[str, Tuple[float, str]] = {}
         self.refresh_error: Optional[str] = None
+        # hub link
+        self._hubs: Dict[int, "hublib.HubClient"] = {}
+        self._followers: Dict[int, asyncio.Task] = {}
+        self._hub_seen: Dict[int, deque] = {}
+        self._fleet_cache: Dict[int, Tuple[float, dict]] = {}
+        self._op_locks: Dict[Tuple[int, int], asyncio.Lock] = {}
+        self._alerted: Dict[Tuple[int, str, str], float] = {}
 
     async def cog_load(self):
         self.bot.add_dynamic_items(HelpButton)
         for gid, data in (await self.config.all_guilds()).items():
             if data.get("ai"):
-                self._enabled.add(gid)
+                self._on.add(gid)
             if data.get("support_channels"):
                 self._support[gid] = set(data["support_channels"])
+            hub = data.get("hub") or {}
+            if hub.get("url") and hub.get("key"):
+                self._start_hub(gid, hub["url"], hub["key"])
         await asyncio.to_thread(self._load_local)
         self.refresh_loop.start()
+        self.ops_loop.start()
 
     async def cog_unload(self):
         self.refresh_loop.cancel()
+        self.ops_loop.cancel()
         self.bot.remove_dynamic_items(HelpButton)
+        for gid in list(self._hubs):
+            await self._stop_hub(gid)
 
     # ---------- what's on disk ----------
 
@@ -711,15 +780,32 @@ class Starglance(commands.Cog):
     #          LOOKUPS FOR THE AI CHAT
     # ==========================================
 
+    def ai_on(self, guild: Optional[discord.Guild]) -> bool:
+        """Whether the AI chat knows Starglance here (each server switches it on: `[p]starglance ai on`)."""
+        return guild is not None and guild.id in self._on
+
     def guide_tools(self, guild: Optional[discord.Guild] = None) -> List[dict]:
-        if guild is None or guild.id not in self._enabled:
+        if guild is None:
             return []
-        return [DOCS_TOOL, CODE_TOOL, ISSUES_TOOL]
+        tools = [DOCS_TOOL, CODE_TOOL, ISSUES_TOOL] if self.ai_on(guild) else []
+        if guild.id in self._hubs:
+            tools += [FLEET_TOOL, OPS_TOOL]
+        return tools
 
     async def guide_prompt_lines(self, guild: discord.Guild) -> List[str]:
         """What Starglance is, how to look things up, and a map of the docs (stable between refreshes, for the cache)."""
-        if guild.id not in self._enabled:
-            return []
+        hub_lines = []
+        if guild.id in self._hubs:
+            org = (await self.config.guild(guild).hub()).get("org") or "this server's org"
+            hub_lines = [
+                f"- This server is connected to {org}'s Starglance hub (its fleet page). For who's flying now, use "
+                "starglance_fleet; for planned or recent ops, starglance_ops. Answer only from what they return "
+                "this turn, give times as the Discord timestamps they include, and link an op's fleet-page address "
+                "when people want to sign up (signing up happens there).",
+                "- Never share invite links; staff hand those out.",
+            ]
+        if not self.ai_on(guild):
+            return ["", "Starglance:", *hub_lines] if hub_lines else []
         releases = self.releases()
         if releases:
             latest = releases[0]
@@ -751,6 +837,7 @@ class Starglance(commands.Cog):
             "- Never ask anyone to post an invite link, API key, token or their hub's address. If they post one, "
             "tell them to delete it.",
             "- Settings, menu names, commands and file paths must match the docs or code exactly.",
+            *hub_lines,
         ]
         if self.docs:
             lines.append("Docs map (page id: title; its sections):")
@@ -763,7 +850,11 @@ class Starglance(commands.Cog):
         return lines
 
     async def guide_call_tool(self, name: str, args: dict, asker: discord.Member) -> str:
-        if asker.guild is None or asker.guild.id not in self._enabled:
+        if asker.guild is None:
+            return "Starglance lookups aren't on in this server."
+        if name in ("starglance_fleet", "starglance_ops"):
+            return await self.hub_lookup(asker.guild, name, args)
+        if not self.ai_on(asker.guild):
             return "Starglance lookups aren't on in this server."
         if name == "starglance_docs":
             return self.docs_lookup(args.get("pages") or [], str(args.get("search") or ""))
@@ -911,7 +1002,7 @@ class Starglance(commands.Cog):
         For the Claude cog: "answer" for messages the AI should answer in a help thread (the asker's, or anyone's
         that @mentions or replies to the bot), "skip" for new questions in a text help channel (handled here).
         """
-        if message.guild is None or message.author.bot or message.guild.id not in self._enabled:
+        if message.guild is None or message.author.bot or not self.ai_on(message.guild):
             return None
         channel = message.channel
         if isinstance(channel, discord.TextChannel) and channel.id in self._support.get(message.guild.id, set()):
@@ -929,7 +1020,7 @@ class Starglance(commands.Cog):
     async def on_message_without_command(self, message: discord.Message):
         """A new question in a text help channel: give it a thread and answer it there."""
         guild = message.guild
-        if guild is None or message.author.bot or guild.id not in self._enabled:
+        if guild is None or message.author.bot or not self.ai_on(guild):
             return
         channel = message.channel
         if not isinstance(channel, discord.TextChannel) or channel.id not in self._support.get(guild.id, set()):
@@ -1017,6 +1108,375 @@ class Starglance(commands.Cog):
                     threads.pop(tid, None)
 
     # ==========================================
+    #                 HUB LINK
+    # ==========================================
+
+    def _start_hub(self, gid: int, url: str, key: str):
+        self._hubs[gid] = hublib.HubClient(url, key)
+        self._followers[gid] = asyncio.create_task(self._follow(gid))
+
+    async def _stop_hub(self, gid: int):
+        task = self._followers.pop(gid, None)
+        if task is not None:
+            task.cancel()
+        client = self._hubs.pop(gid, None)
+        if client is not None:
+            await client.close()
+        self._fleet_cache.pop(gid, None)
+
+    async def _set_hub_error(self, guild: discord.Guild, text: Optional[str]):
+        if await self.config.guild(guild).hub_error() != text:
+            await self.config.guild(guild).hub_error.set(text)
+
+    async def _follow(self, gid: int):
+        """Follow a hub's event stream for good: catch up after each (re)connect, back off while it's down."""
+        delay = 5
+        while gid in self._hubs:
+            client, guild = self._hubs[gid], self.bot.get_guild(gid)
+            if guild is None:
+                await asyncio.sleep(60)
+                continue
+            try:
+                async with client.connect_stream() as ws:
+                    delay = 5
+                    await self._set_hub_error(guild, None)
+                    await self._catch_up(guild)
+                    async for msg in ws:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            try:
+                                data = msg.json()
+                            except ValueError:
+                                continue
+                            if isinstance(data, dict) and data.get("type") == "event":
+                                await self._hub_event(guild, data)
+                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                    if ws.close_code == 4001:
+                        raise hublib.HubError(401, "The hub's API key was deleted.")
+            except asyncio.CancelledError:
+                raise
+            except aiohttp.WSServerHandshakeError as e:
+                refused = e.status in (401, 403)
+                await self._set_hub_error(guild, "The hub refused the API key." if refused
+                                          else f"The hub's event stream answered {e.status}.")
+                delay = HUB_RETRY_SECONDS if refused else delay
+            except hublib.HubError as e:
+                await self._set_hub_error(guild, e.text)
+                delay = HUB_RETRY_SECONDS if e.status in (401, 403) else delay
+            except Exception as e:
+                log.warning("Starglance hub stream for guild %s: %r", gid, e)
+                await self._set_hub_error(guild, "I couldn't reach the hub.")
+            await asyncio.sleep(delay)
+            delay = delay if delay >= HUB_RETRY_SECONDS else min(delay * 2, 600)
+
+    async def _catch_up(self, guild: discord.Guild):
+        """Events since the last one acted on (the stream only sends new ones)."""
+        client = self._hubs.get(guild.id)
+        since = await self.config.guild(guild).hub_last_t()
+        if client is None or not since:
+            return
+        for event in await client.events(since):
+            await self._hub_event(guild, event)
+
+    async def _hub_event(self, guild: discord.Guild, event: dict):
+        """One event from the stream or the catch-up: op events update op cards; alerts go to the alerts channel."""
+        kind, t = event.get("kind"), int(event.get("t") or 0)
+        acts = (event.get("member") is None and kind in hublib.OP_KINDS) or kind in hublib.ALERT_KINDS
+        if not acts:
+            return
+        seen = self._hub_seen.setdefault(guild.id, deque(maxlen=500))
+        key = (t, kind, event.get("member"), json.dumps(event.get("data"), sort_keys=True, default=str)[:300])
+        if key in seen:
+            return
+        seen.append(key)
+        fresh = hublib.now_ms() - t < FRESH_MS
+        try:
+            if kind in hublib.ALERT_KINDS:
+                if fresh:
+                    await self._alert(guild, event)
+            else:
+                await self._op_event(guild, event, fresh)
+        except Exception:
+            log.exception("Starglance hub event %s failed", kind)
+        if t > await self.config.guild(guild).hub_last_t():
+            await self.config.guild(guild).hub_last_t.set(t)
+
+    # ---------- the fleet and names ----------
+
+    async def fleet(self, guild: discord.Guild, fresh: bool = False) -> dict:
+        client = self._hubs.get(guild.id)
+        if client is None:
+            raise hublib.HubError(0, "This server isn't connected to a Starglance hub.")
+        cached = self._fleet_cache.get(guild.id)
+        if cached and not fresh and time.monotonic() - cached[0] < FLEET_CACHE_SECONDS:
+            return cached[1]
+        data = await client.fleet()
+        self._fleet_cache[guild.id] = (time.monotonic(), data)
+        return data
+
+    async def who_is_who(self, guild: discord.Guild, extra: Optional[List[dict]] = None
+                         ) -> Tuple[Dict[str, str], Dict[str, int]]:
+        """
+        ({hub member id: name}, {hub member id: Discord user id}) for the roster, every wing's members and `extra`
+        ({id, name}: an op's people, who may have no PC and so aren't on the roster). Empty if the fleet can't be read.
+        """
+        try:
+            fleet = await self.fleet(guild)
+        except hublib.HubError:
+            fleet = {}
+        members = list(fleet.get("members") or [])
+        known = {m.get("id") for m in members}
+        for m in [m for wing in fleet.get("wings") or [] for m in wing.get("members") or []] + list(extra or []):
+            if m.get("id") and m["id"] not in known:
+                known.add(m["id"])
+                members.append(m)
+        names = {m["id"]: m.get("name") for m in members if m.get("id")}
+        manual = await self.config.guild(guild).hub_links()
+        return names, hublib.discord_links(members, manual, getattr(guild, "members", []))
+
+    # ---------- ops ----------
+
+    def op_view(self, op: dict, names: Dict[str, str], links: Dict[str, int]) -> ui.CardView:
+        state = op.get("state") or "posted"
+        url = hublib.op_url(op)
+        buttons = [discord.ui.Button(style=discord.ButtonStyle.link, label="Open on the fleet page", url=url)] \
+            if url.startswith("http") else []
+        footer = {"posted": "Sign up on the fleet page", "live": "Join in on the fleet page",
+                  "ended": "The after-action report is on the fleet page"}.get(state)
+        color = ui.MUTED if state in ("ended", "cancelled") else ui.SUCCESS
+        return ui.CardView(ui.card(*hublib.op_blocks(op, links, names), ui.SEPARATOR if buttons else None,
+                                   buttons or None, title=f"{TOPIC} {ui.truncate(op.get('title') or 'An op', 90)}",
+                                   color=color, footer=footer))
+
+    async def _ops(self, guild: discord.Guild) -> List[dict]:
+        client = self._hubs.get(guild.id)
+        if client is None:
+            raise hublib.HubError(0, "This server isn't connected to a Starglance hub.")
+        return await client.ops()
+
+    async def _op_event(self, guild: discord.Guild, event: dict, fresh: bool):
+        data = event.get("data") or {}
+        summary = data.get("op") or {}
+        if summary.get("id") is None:
+            return
+        try:
+            op = next((o for o in await self._ops(guild) if o.get("id") == summary["id"]), None)
+        except hublib.HubError:
+            op = None
+        if op is None:   # gone from the hub's list: build what the event says
+            kind = event.get("kind")
+            state = {"event_cancelled": "cancelled", "event_ended": "ended", "event_started": "live"}.get(
+                kind, summary.get("state") or "posted")
+            op = {**summary, "summary": summary, "state": state, "commander": None}
+            if kind == "event_ended" and data.get("report"):
+                op["report"] = {"minutes": data.get("minutes"), "totals": data.get("report")}
+        await self.show_op(guild, op, kind=event.get("kind"), fresh=fresh)
+
+    async def show_op(self, guild: discord.Guild, op: dict, *, kind: Optional[str] = None, fresh: bool = False):
+        """
+        Post or redraw an op's card in the ops channel, and send its pings: the ops role 30 minutes before, the
+        players (or the role) when it starts. Finished ops are never posted, and their ping lines are deleted.
+        """
+        conf = self.config.guild(guild)
+        channel_id = await conf.ops_channel()
+        if not channel_id or op.get("id") is None:
+            return
+        lock = self._op_locks.setdefault((guild.id, op["id"]), asyncio.Lock())
+        async with lock:
+            records = await conf.hub_ops()
+            rec = records.get(str(op["id"]))
+            names, links = await self.who_is_who(guild, hublib.op_people(op))
+            view = self.op_view(op, names, links)
+            sig = hashlib.sha1(card_signature(view).encode()).hexdigest()
+            state = op.get("state") or "posted"
+            if rec is None:
+                if state in ("ended", "cancelled"):
+                    return
+                channel = guild.get_channel_or_thread(channel_id)
+                if channel is None:
+                    return
+                try:
+                    message = await ui.send_card(channel, view)
+                except discord.HTTPException as e:
+                    log.warning("Couldn't post an op card in %s: %s", channel_id, e)
+                    return
+                rec = {"message_id": message.id, "channel_id": channel.id, "pings": [], "pinged": [],
+                       "sig": sig, "state": state, "at": hublib.now_ms()}
+            elif rec.get("sig") != sig and not rec.get("gone"):
+                channel = guild.get_channel_or_thread(rec["channel_id"])
+                try:
+                    if channel is not None:
+                        await channel.get_partial_message(rec["message_id"]).edit(view=view,
+                                                                                  allowed_mentions=ui.NO_PINGS)
+                    rec["sig"] = sig
+                except discord.NotFound:
+                    rec["gone"] = True   # someone deleted the card: leave the op alone
+                except discord.HTTPException as e:
+                    log.debug("Couldn't redraw op card %s: %s", rec["message_id"], e)
+            rec["state"], rec["at"] = state, hublib.now_ms()
+            if fresh and not rec.get("gone"):
+                if kind == "event_starting" and "starting" not in rec["pinged"]:
+                    await self._op_ping(guild, rec, op, "starting", links, role=True)
+                elif kind == "event_started" and "started" not in rec["pinged"]:
+                    await self._op_ping(guild, rec, op, "started", links, role=False)
+            if state in ("ended", "cancelled") and rec.get("pings"):
+                channel = guild.get_channel_or_thread(rec["channel_id"])
+                for mid in rec["pings"]:
+                    try:
+                        if channel is not None:
+                            await channel.get_partial_message(mid).delete()
+                    except discord.HTTPException:
+                        pass
+                rec["pings"] = []
+            async with conf.hub_ops() as saved:
+                saved[str(op["id"])] = rec
+
+    async def _op_ping(self, guild: discord.Guild, rec: dict, op: dict, which: str, links: Dict[str, int], *,
+                       role: bool):
+        """A short line that pings, linking to the op's card."""
+        rec["pinged"].append(which)
+        users = [links[s["member"]] for s in hublib.signed_up(op, "going") if s.get("member") in links]
+        role_obj = guild.get_role(await self.config.guild(guild).ops_role() or 0)
+        if not role and not users:
+            role = True   # nobody linked: the role hears it instead
+        mentions = ([role_obj.mention] if role and role_obj else []) + [f"<@{u}>" for u in dict.fromkeys(users)]
+        if not mentions:
+            return
+        title = discord.utils.escape_markdown(op.get("title") or "The op")
+        text = (f"⏰ {' '.join(mentions)} **{title}** starts {hublib.stamp(op.get('starts_at'), 'R')}"
+                if which == "starting" else f"🚀 {' '.join(mentions)} **{title}** is forming up")
+        link = f"https://discord.com/channels/{guild.id}/{rec['channel_id']}/{rec['message_id']}"
+        channel = guild.get_channel_or_thread(rec["channel_id"])
+        if channel is None:
+            return
+        pings = discord.AllowedMentions(everyone=False, users=[discord.Object(u) for u in users][:100],
+                                        roles=[role_obj] if role and role_obj else False)
+        try:
+            message = await channel.send(f"{text}: {link}", allowed_mentions=pings)
+            rec["pings"].append(message.id)
+        except discord.HTTPException as e:
+            log.debug("Couldn't send an op ping: %s", e)
+
+    async def _alert(self, guild: discord.Guild, event: dict):
+        channel = guild.get_channel_or_thread(await self.config.guild(guild).alerts_channel() or 0)
+        mid, kind = event.get("member") or "", event.get("kind")
+        if channel is None or not mid:
+            return
+        last = self._alerted.get((guild.id, mid, kind))
+        if last and time.monotonic() - last < ALERT_GAP_SECONDS:
+            return
+        self._alerted[(guild.id, mid, kind)] = time.monotonic()
+        names, links = await self.who_is_who(guild)
+        name = hublib.who(mid, names.get(mid), links)
+        data = event.get("data") or {}
+        if kind == "incapacitated":
+            text = f"🚑 {name} is down."
+        else:
+            ship = data.get("ship") or "their ship"
+            by = data.get("by")
+            text = f"💥 {name} lost {ship if data.get('ship') else 'their ship'}" + (f" to {by}" if by else "") + "."
+        try:
+            await channel.send(text, allowed_mentions=ui.NO_PINGS)
+        except discord.HTTPException as e:
+            log.debug("Couldn't post a fleet alert: %s", e)
+
+    @tasks.loop(minutes=OPS_POLL_MINUTES)
+    async def ops_loop(self):
+        """Signups have no events: redraw open ops' cards, post ones missed, and forget old finished ones."""
+        cutoff = hublib.now_ms() - OP_KEEP_DAYS * 86_400_000
+        for gid in list(self._hubs):
+            guild = self.bot.get_guild(gid)
+            if guild is None or not await self.config.guild(guild).ops_channel():
+                continue
+            try:
+                ops = await self._ops(guild)
+            except hublib.HubError:
+                continue
+            records = await self.config.guild(guild).hub_ops()
+            for op in ops:
+                rec = records.get(str(op.get("id")))
+                if rec is None and op.get("state") not in ("posted", "live"):
+                    continue
+                if rec is not None and rec.get("state") in ("ended", "cancelled") and \
+                        op.get("state") == rec.get("state"):
+                    continue
+                try:
+                    await self.show_op(guild, op)
+                except Exception:
+                    log.exception("Couldn't refresh op %s", op.get("id"))
+            async with self.config.guild(guild).hub_ops() as saved:
+                for key in [k for k, r in saved.items()
+                            if r.get("state") in ("ended", "cancelled") and (r.get("at") or 0) < cutoff]:
+                    saved.pop(key, None)
+
+    @ops_loop.before_loop
+    async def _before_ops(self):
+        await self.bot.wait_until_red_ready()
+
+    # ---------- for the AI chat ----------
+
+    async def hub_lookup(self, guild: discord.Guild, name: str, args: dict) -> str:
+        if guild.id not in self._hubs:
+            return "This server isn't connected to a Starglance hub."
+        try:
+            if name == "starglance_fleet":
+                return hublib.fleet_text(await self.fleet(guild), str(args.get("member") or ""))
+            ops = await self._ops(guild)
+        except hublib.HubError as e:
+            return f"{e.text} Say you couldn't check just now."
+        names, _ = await self.who_is_who(guild)
+        wanted = ("posted", "live", "ended", "cancelled") if args.get("include_ended") else ("posted", "live")
+        ops = [o for o in ops if o.get("state") in wanted]
+        if not ops:
+            return "No ops are posted or running." if not args.get("include_ended") else "No recent ops."
+        return "\n".join(hublib.op_text(o, names) for o in ops)
+
+    # ---------- connecting ----------
+
+    async def connect_hub(self, guild: discord.Guild, url: str, key: str) -> str:
+        """Check a hub address and key, save them, and start following its events. Returns a line for the admin."""
+        base = hublib.normalize_url(url)
+        key = (key or "").strip()
+        if base is None:
+            return ui.line(ui.FAIL, "That isn't a hub address.", hint="Use its web address, like https://yourorg.starglance.app")
+        if len(key) < 10:
+            return ui.line(ui.FAIL, "That isn't an API key.",
+                           hint="Make one on the fleet page: your name → Admin → Integrations.")
+        client = hublib.HubClient(base, key)
+        try:
+            await client.health()
+            fleet = await client.fleet()
+        except hublib.HubError as e:
+            return ui.line(ui.FAIL, e.text, hint="Check the address, and that the key has the read scope.")
+        finally:
+            await client.close()
+        await self._stop_hub(guild.id)
+        conf = self.config.guild(guild)
+        org = fleet.get("org") or "the org"
+        await conf.hub.set({"url": base, "key": key, "org": org, "at": hublib.now_ms()})
+        await conf.hub_last_t.set(int(fleet.get("t") or hublib.now_ms()))
+        await conf.hub_error.set(None)
+        await conf.hub_ops.set({})
+        self._start_hub(guild.id, base, key)
+        count = len(fleet.get("members") or [])
+        channel = guild.get_channel_or_thread(await conf.ops_channel() or 0)
+        prefix = (await self.bot.get_valid_prefixes(guild))[0]
+        hint = f"Op cards go to {channel.mention}." if channel else \
+            f"Pick where op cards go: `{prefix}starglance hub ops #channel`."
+        return ui.line(ui.DONE, f"Connected to **{discord.utils.escape_markdown(org)}**: "
+                       f"{ui.plural(count, 'member')} with a linked PC.", hint=hint)
+
+    async def disconnect_hub(self, guild: discord.Guild) -> str:
+        if guild.id not in self._hubs and not (await self.config.guild(guild).hub()).get("url"):
+            return "⚠️ This server isn't connected to a hub."
+        await self._stop_hub(guild.id)
+        conf = self.config.guild(guild)
+        await conf.hub.set({})
+        await conf.hub_error.set(None)
+        return ui.line(ui.DONE, "Disconnected from the hub. Its API key is deleted here.",
+                       hint="Delete the key on the fleet page too: your name → Admin → Integrations.")
+
+    # ==========================================
     #                  COMMANDS
     # ==========================================
 
@@ -1040,8 +1500,20 @@ class Starglance(commands.Cog):
             ("Ask a human pings", role.mention if role else "Nobody (staff just see the message)"),
             ("Docs and code", source),
         ]
+        hub = conf["hub"] or {}
+        mention = lambda cid: getattr(guild.get_channel_or_thread(cid or 0), "mention", None)  # noqa: E731
+        ops_role = guild.get_role(conf["ops_role"] or 0)
+        hub_rows = [
+            ("Hub", f"{hub.get('org')} · {hub.get('url')} · key {hublib.mask_key(hub.get('key', ''))}"
+             if hub.get("url") else "Not connected"),
+            ("Op cards", mention(conf["ops_channel"]) or "Off"),
+            ("Op reminders ping", ops_role.mention if ops_role else "Nobody (players still hear the start)"),
+            ("Fleet alerts", mention(conf["alerts_channel"]) or "Off"),
+        ]
         prefix = (await self.bot.get_valid_prefixes(guild))[0]
-        return ui.CardView(ui.card(ui.settings_text(rows), ui.SEPARATOR,
+        problem = ui.line(ui.WARN, f"The hub: {conf['hub_error']}") if hub.get("url") and conf["hub_error"] else None
+        return ui.CardView(ui.card(ui.settings_text(rows), "**Hub link**", ui.settings_text(hub_rows), problem,
+                                   ui.SEPARATOR,
                                    title=f"{TOPIC} Starglance settings", color=ui.BRAND,
                                    footer=f"`{prefix}help starglance` shows how to change these · Staff only"))
 
@@ -1064,7 +1536,7 @@ class Starglance(commands.Cog):
 
     async def set_ai(self, guild: discord.Guild, enabled: bool):
         await self.config.guild(guild).ai.set(enabled)
-        (self._enabled.add if enabled else self._enabled.discard)(guild.id)
+        (self._on.add if enabled else self._on.discard)(guild.id)
 
     @starglance.group(name="support", invoke_without_command=True)
     @checks.admin_or_permissions(manage_guild=True)
@@ -1102,7 +1574,7 @@ class Starglance(commands.Cog):
             self._support[guild.id] = set(ids)
         if not add:
             return ui.line(ui.DONE, f"{channel.mention} isn't a help channel any more.")
-        turned_on = guild.id not in self._enabled
+        turned_on = not self.ai_on(guild)
         if turned_on:
             await self.set_ai(guild, True)
         how = "Each post there gets an answer." if isinstance(channel, discord.ForumChannel) else \
@@ -1129,3 +1601,229 @@ class Starglance(commands.Cog):
         async with ctx.typing():
             line = await self.refresh(force=force)
         await ctx.send(line)
+
+    # ---------- hub settings ----------
+
+    @starglance.group(name="hub", invoke_without_command=True)
+    @checks.admin_or_permissions(manage_guild=True)
+    async def starglance_hub(self, ctx: commands.Context):
+        """Connect this server to your org's Starglance hub: op cards, reminders, `[p]fleet` and fleet alerts."""
+        await ui.send_card(ctx, await self.settings_view(ctx.guild))
+
+    @starglance_hub.command(name="connect")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def hub_connect(self, ctx: commands.Context):
+        """Connect a hub: opens a private form for its address and an API key (the key never shows in chat)."""
+        view = ConnectView(self, ctx.author.id)
+        view.message = await ui.send_card(ctx, view)
+
+    @starglance_hub.command(name="disconnect")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def hub_disconnect(self, ctx: commands.Context):
+        """Disconnect the hub and forget its API key."""
+        await ctx.send(await self.disconnect_hub(ctx.guild))
+
+    @starglance_hub.command(name="ops")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def hub_ops_channel(self, ctx: commands.Context, channel: Optional[discord.TextChannel] = None):
+        """Where op cards go (leave the channel out to stop posting them)."""
+        await self.config.guild(ctx.guild).ops_channel.set(channel.id if channel else None)
+        if channel is None:
+            return await ctx.send(ui.line(ui.DONE, "Op cards are off."))
+        await ctx.send(ui.line(ui.DONE, f"Op cards go to {channel.mention}.",
+                               hint="Upcoming ops show up within a few minutes." if ctx.guild.id in self._hubs
+                               else "Connect a hub first: `starglance hub connect`."))
+
+    @starglance_hub.command(name="role")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def hub_ops_role(self, ctx: commands.Context, role: Optional[discord.Role] = None):
+        """The role pinged 30 minutes before an op starts (leave it out to ping nobody then)."""
+        await self.config.guild(ctx.guild).ops_role.set(role.id if role else None)
+        await ctx.send(ui.line(ui.DONE, f"{role.mention} hears about ops 30 minutes before they start." if role
+                               else "Nobody is pinged 30 minutes before ops now."), allowed_mentions=ui.NO_PINGS)
+
+    @starglance_hub.command(name="alerts")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def hub_alerts(self, ctx: commands.Context, channel: Optional[discord.TextChannel] = None):
+        """Where fleet alerts go: someone downed, or a ship lost (leave the channel out to turn them off)."""
+        await self.config.guild(ctx.guild).alerts_channel.set(channel.id if channel else None)
+        await ctx.send(ui.line(ui.DONE, f"Fleet alerts go to {channel.mention}." if channel
+                               else "Fleet alerts are off."))
+
+    # ---------- for everyone ----------
+
+    async def fleet_board(self, guild: discord.Guild) -> Tuple[Optional[ui.Board], Optional[str]]:
+        try:
+            fleet = await self.fleet(guild)
+        except hublib.HubError as e:
+            return None, ui.line(ui.FAIL, e.text)
+        _, links = await self.who_is_who(guild)
+        org = discord.utils.escape_markdown(fleet.get("org") or "The fleet")
+        board = ui.Board(f"{TOPIC} {org}", [ui.row(main, detail) for main, detail in hublib.fleet_rows(fleet, links)],
+                         header=hublib.fleet_header(fleet), color=ui.BRAND, empty="Nobody's on right now.",
+                         footer="🟢 in game")
+        return board, None
+
+    @commands.group(name="fleet", invoke_without_command=True)
+    @commands.guild_only()
+    async def fleet_cmd(self, ctx: commands.Context):
+        """Who's on in your org's Starglance fleet right now."""
+        if ctx.guild.id not in self._hubs:
+            return await ctx.send(ui.line(ui.ASK, "This server isn't connected to a Starglance hub."))
+        board, problem = await self.fleet_board(ctx.guild)
+        if board is None:
+            return await ctx.send(problem)
+        await board.send(ctx)
+
+    @app_commands.command(name="fleet", description="Who's on in your org's Starglance fleet (only you see it)")
+    @app_commands.guild_only()
+    async def slash_fleet(self, interaction: discord.Interaction):
+        if interaction.guild.id not in self._hubs:
+            return await ui.respond(interaction, ui.line(ui.ASK, "This server isn't connected to a Starglance hub."))
+        await interaction.response.defer(ephemeral=True)
+        board, problem = await self.fleet_board(interaction.guild)
+        if board is None:
+            return await interaction.followup.send(problem, ephemeral=True)
+        await board.send(interaction, ephemeral=True)
+
+    @fleet_cmd.command(name="link")
+    async def fleet_link(self, ctx: commands.Context, *, member: str):
+        """
+        Tell the bot which fleet member you are, so op pings and cards find you. Give your name on the fleet page,
+        or your member id (the part after #m= when you open yourself there). Signing in to the fleet page with
+        Discord usually does this for you.
+        """
+        if ctx.guild.id not in self._hubs:
+            return await ctx.send(ui.line(ui.ASK, "This server isn't connected to a Starglance hub."))
+        try:
+            fleet = await self.fleet(ctx.guild, fresh=True)
+        except hublib.HubError as e:
+            return await ctx.send(ui.line(ui.FAIL, e.text))
+        names, _ = await self.who_is_who(ctx.guild)
+        wanted = member.strip().removeprefix("#m=").lower()
+        found = [mid for mid, name in names.items() if mid.lower() == wanted or (name or "").lower() == wanted]
+        if len(found) != 1:
+            return await ctx.send(ui.line(ui.ASK, f"There's no fleet member called **{discord.utils.escape_markdown(member)}**."
+                                          if not found else "Several fleet members have that name.",
+                                          hint="Use your member id: open yourself on the fleet page and copy what's "
+                                          "after #m= in the address."))
+        async with self.config.guild(ctx.guild).hub_links() as links:
+            links[str(ctx.author.id)] = found[0]
+        await ctx.send(ui.line(ui.DONE, f"You're **{discord.utils.escape_markdown(names[found[0]] or found[0])}** "
+                               "on the fleet now."))
+
+    @fleet_cmd.command(name="unlink")
+    async def fleet_unlink(self, ctx: commands.Context):
+        """Forget which fleet member you said you are."""
+        async with self.config.guild(ctx.guild).hub_links() as links:
+            gone = links.pop(str(ctx.author.id), None)
+        await ctx.send(ui.line(ui.DONE, "Forgotten.") if gone else "⚠️ You hadn't linked yourself.")
+
+    @fleet_cmd.command(name="invite")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def fleet_invite(self, ctx: commands.Context, member: Optional[discord.Member] = None):
+        """DM someone (or yourself) a single-use invite to the fleet, good for 7 days."""
+        if ctx.guild.id not in self._hubs:
+            return await ctx.send(ui.line(ui.ASK, "This server isn't connected to a Starglance hub."))
+        target = member or ctx.author
+        try:
+            invite = await self._hubs[ctx.guild.id].invite(f"Discord: {target.display_name}")
+        except hublib.HubError as e:
+            hint = "The hub's API key needs the invites scope." if e.status == 403 else None
+            return await ctx.send(ui.line(ui.FAIL, e.text, hint=hint))
+        url = invite.get("url")
+        if not url:
+            return await ctx.send(ui.line(ui.FAIL, "The hub didn't send an invite back."))
+        org = (await self.config.guild(ctx.guild).hub()).get("org") or "the fleet"
+        text = (f"🛰️ Your invite to **{discord.utils.escape_markdown(org)}**'s fleet on Starglance: {url}\n"
+                + ui.hint("It works once and lasts 7 days. Don't share it."))
+        name = discord.utils.escape_markdown(target.display_name)
+        try:
+            await target.send(text)
+        except discord.HTTPException:
+            if target is ctx.author:
+                return await ctx.send(ui.line(ui.FAIL, "I couldn't DM you.", hint="Open your DMs and try again."))
+            try:
+                await ctx.author.send(f"I couldn't DM **{name}**, so here's their invite to pass on:\n{text}")
+            except discord.HTTPException:
+                return await ctx.send(ui.line(ui.FAIL, f"I couldn't DM **{name}** or you."))
+            return await ctx.send(ui.line(ui.WARN, f"**{name}** has DMs closed, so I sent the invite to you."))
+        await ctx.send(ui.line(ui.DONE, f"Sent **{name}** a fleet invite by DM." if target is not ctx.author
+                               else "Sent you a fleet invite by DM."))
+
+    @commands.command(name="ops")
+    @commands.guild_only()
+    async def ops_cmd(self, ctx: commands.Context):
+        """Your org's upcoming and running Starglance ops, with links to sign up."""
+        if ctx.guild.id not in self._hubs:
+            return await ctx.send(ui.line(ui.ASK, "This server isn't connected to a Starglance hub."))
+        try:
+            ops = [o for o in await self._ops(ctx.guild) if o.get("state") in ("posted", "live")]
+        except hublib.HubError as e:
+            return await ctx.send(ui.line(ui.FAIL, e.text))
+        ops.sort(key=lambda o: (o.get("state") != "live", o.get("starts_at") or 0))
+        rows = []
+        for op in ops:
+            title = discord.utils.escape_markdown(op.get("title") or "An op")
+            url = hublib.op_url(op)
+            main = (f"[**{title}**]({url})" if url.startswith("http") else f"**{title}**") + \
+                (" 🟢" if op.get("state") == "live" else "")
+            going, places = len(hublib.signed_up(op)), sum(n for _, _, n in hublib.open_places(op))
+            detail = " · ".join(p for p in (hublib.stamp(op.get("starts_at"), "f"), f"{going} going",
+                                            f"{places} open" if places else "") if p)
+            rows.append(ui.row(main, detail))
+        org = discord.utils.escape_markdown((await self.config.guild(ctx.guild).hub()).get("org") or "Starglance")
+        await ui.Board(f"{TOPIC} {org} ops", rows, color=ui.BRAND, empty="No ops are posted right now.",
+                       footer="🟢 under way").send(ctx)
+
+
+def card_signature(view) -> str:
+    """A card's text and link buttons, to tell whether a redraw would change anything."""
+    parts = []
+    for item in view.walk_children():
+        if isinstance(item, discord.ui.TextDisplay):
+            parts.append(item.content)
+        elif isinstance(item, discord.ui.Button):
+            parts.append(f"{item.label}|{item.url}")
+    return "\n".join(parts)
+
+
+class HubModal(discord.ui.Modal, title="Connect a Starglance hub"):
+    url = discord.ui.TextInput(label="Hub address", placeholder="https://yourorg.starglance.app", max_length=200)
+    key = discord.ui.TextInput(label="API key", placeholder="ftk_… (fleet page: your name → Admin → Integrations)",
+                               max_length=200)
+
+    def __init__(self, cog: "Starglance", view: "ConnectView"):
+        super().__init__()
+        self.cog, self.view = cog, view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        line = await self.cog.connect_hub(interaction.guild, self.url.value, self.key.value)
+        await interaction.followup.send(line, ephemeral=True)
+        if line.startswith(ui.DONE):
+            self.view.stop()
+            try:
+                await self.view.message.edit(view=ui.CardView(ui.card(line, title=f"{TOPIC} Hub link",
+                                                                       color=ui.BRAND)))
+            except (discord.HTTPException, AttributeError):
+                pass
+
+
+class ConnectView(ui.ExpiringCard):
+    """Connect a hub: a button that opens the private form (only the admin who asked can use it)."""
+
+    expired_note = "Expired. Nothing was saved."
+
+    def __init__(self, cog: "Starglance", owner_id: int):
+        button = discord.ui.Button(label="Enter hub details", style=discord.ButtonStyle.primary)
+        button.callback = self._open
+        super().__init__(owner_id, ui.card(
+            "Connect this server to your org's Starglance hub for op cards and reminders, `fleet`, and fleet alerts.",
+            ui.hint("You'll need the hub's address and an API key with the read scope (add invites for fleet "
+                    "invites). Make the key on the fleet page: your name → Admin → Integrations."),
+            [button], title=f"{TOPIC} Hub link", color=ui.BRAND), timeout=600)
+        self.cog = cog
+
+    async def _open(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(HubModal(self.cog, self))

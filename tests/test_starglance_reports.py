@@ -203,8 +203,56 @@ async def main():
           and thread.sent[-1].content == f"🛰️ <@{alex.id}> The team decided not to file your bug report as an issue."
                                          "\n> Already known: #42.", thread.sent[-1].content)
 
+    async def token_ok():
+        return "Works"
+    real_status, sg.token_status = sg.token_status, token_ok
     view = card_text(await sg.settings_view(guild))
-    check("**Bug reports go to** · <#700>" in view, "on the settings card")
+    check("**Bug reports go to** · <#700>" in view and "**GitHub token** · Works" in view, "on the settings card")
+    sg.token_status = real_status
+
+    # ================= a token GitHub refuses: reads go on without it =================
+    class FakeResp:
+        def __init__(self, status, data):
+            self.status, self.data = status, data
+
+        async def json(self, content_type=None):
+            return self.data
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    seen = []
+
+    class FakeSession:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def get(self, url, params=None, headers=None):
+            seen.append("Authorization" in (headers or {}))
+            if "Authorization" in (headers or {}):
+                return FakeResp(401, {"message": "Bad credentials"})
+            return FakeResp(200, {"items": []})
+
+    real_session = sg_mod.aiohttp.ClientSession
+    sg_mod.aiohttp.ClientSession = FakeSession
+    try:
+        sg2 = sg_mod.Starglance(bot)
+        data = await sg2._http_json("https://api.github.com/search/issues", {"q": "x"})
+        status = await sg2.token_status()
+    finally:
+        sg_mod.aiohttp.ClientSession = real_session
+    check(data == {"items": []} and seen[:2] == [True, False] and "refused the token" in sg2.token_problem,
+          f"a refused token: the read is tried again without it: {seen}")
+    check(status.startswith("⚠️ GitHub refused it (401)"), status)
     await sg.starglance_issues.callback(sg, ctx, None)
     check("starglance_report_bug" not in [t["name"] for t in sg.guide_tools(guild)], "switched off again")
 

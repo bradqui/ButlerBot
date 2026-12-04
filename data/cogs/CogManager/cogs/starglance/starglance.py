@@ -708,6 +708,7 @@ class Starglance(commands.Cog):
         self._refresh_lock = asyncio.Lock()
         self._issue_cache: Dict[str, Tuple[float, str]] = {}
         self.refresh_error: Optional[str] = None
+        self.token_problem: Optional[str] = None
         # hub link
         self._hubs: Dict[int, "hublib.HubClient"] = {}
         self._followers: Dict[int, asyncio.Task] = {}
@@ -804,11 +805,43 @@ class Starglance(commands.Cog):
         return headers
 
     async def _http_json(self, url: str, params: Optional[dict] = None):
+        """
+        A GitHub API read. The token (when set) is only for higher rate limits here: if GitHub refuses it for a read
+        (a typo, an expired token, or an endpoint that doesn't take fine-grained tokens), the read is tried again
+        without it, so docs, code and issue lookups keep working. Filing still needs a working token.
+        """
+        headers = await self._github_headers()
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
-            async with session.get(url, params=params, headers=await self._github_headers()) as resp:
+            async with session.get(url, params=params, headers=headers) as resp:
+                if resp.status in (401, 403) and "Authorization" in headers:
+                    self.token_problem = f"GitHub refused the token for reading ({resp.status})"
+                    log.warning("GitHub refused the token for %s (%s); trying without it", url, resp.status)
+                else:
+                    if resp.status >= 400:
+                        raise RuntimeError(f"GitHub answered {resp.status} for {url}")
+                    return await resp.json(content_type=None)
+            headers.pop("Authorization", None)
+            async with session.get(url, params=params, headers=headers) as resp:
                 if resp.status >= 400:
                     raise RuntimeError(f"GitHub answered {resp.status} for {url}")
                 return await resp.json(content_type=None)
+
+    async def token_status(self) -> str:
+        """Whether GitHub takes the token (a read of the repo), for the settings card."""
+        try:
+            token = (await self.bot.get_shared_api_tokens("github")).get("token")
+        except Exception:
+            token = None
+        if not token:
+            return "Not set (only filing bug reports needs one)"
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.get(f"{API}/repos/{REPO}", headers=await self._github_headers()) as resp:
+                    if resp.status == 200:
+                        return "Works"
+                    return f"⚠️ GitHub refused it ({resp.status}): check it, or make a new one"
+        except (aiohttp.ClientError, TimeoutError):
+            return "Couldn't reach GitHub to check it"
 
     async def _http_bytes(self, url: str) -> bytes:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
@@ -953,7 +986,8 @@ class Starglance(commands.Cog):
             "- Settings, menu names, commands and file paths must match the docs or code exactly.",
             *([
                 "- Bug reports: when the docs and code show it's very likely a bug, and starglance_issues finds no "
-                "issue for it, offer to send it to the team. Only if they say yes, call starglance_report_bug with "
+                "issue for it (or can't be reached: then say so, staff check for duplicates), offer to send it to "
+                "the team. Only if they say yes, call starglance_report_bug with "
                 "their version, what happened, how to see it, any log lines they shared, and what you found (file "
                 "and line). Then tell them staff will review it and they'll hear back in this conversation. If an "
                 "issue already covers it, link that instead. Never claim a report was filed: staff decide.",
@@ -1045,7 +1079,8 @@ class Starglance(commands.Cog):
                 return "Give words to search for, or an issue number."
         except Exception as e:
             log.warning("Starglance issue lookup failed: %s", e)
-            return "GitHub didn't answer. Say you couldn't check the issues just now."
+            return ("GitHub didn't answer, so existing issues couldn't be checked just now. Say so. If they want "
+                    "a bug report sent, you can still send it: staff check for duplicates.")
         self._issue_cache[key] = (time.monotonic(), result)
         return result
 
@@ -2275,6 +2310,7 @@ class Starglance(commands.Cog):
             ("Docs and code", source),
             ("Bug reports go to", getattr(guild.get_channel_or_thread(conf["issues_channel"] or 0), "mention", None)
              or "Off"),
+            ("GitHub token", await self.token_status()),
         ]
         hub = conf["hub"] or {}
         mention = lambda cid: getattr(guild.get_channel_or_thread(cid or 0), "mention", None)  # noqa: E731

@@ -730,7 +730,7 @@ class Starglance(commands.Cog):
             "any error message, setting or symptom they mention.",
             "- When the docs don't settle it, or it might be a bug, read the code with starglance_code: search for "
             "the message or setting, then read around it. Use the version they run if it matters (ask if you need "
-            "it; Starglance shows it in the app and `starglance status` prints it).",
+            "it: it's at the bottom of Settings → Agent, as \"Agent 1.3.0\", and in a problem report's report.json).",
             "- Before calling something a new bug, search starglance_issues; if an issue matches, link it.",
             "- Say what the docs say, what the code does (name the file and line), and how sure you are. If it "
             "looks like a bug, say so plainly, then suggest a problem report (the problem-reports page) and a "

@@ -84,7 +84,7 @@ COG_TOPICS = {
     "autoroom": "voice/", "easytranslate": "translate/", "mod": "moderation/", "mutes": "moderation/",
     "warnings": "moderation/", "modlog": "moderation/", "cleanup": "moderation/", "clearchannel": "moderation/",
     "filter": "filters/", "censord": "filters/", "antispam": "filters/", "permissions": "admin/", "alias": "admin/",
-    "customcommands": "admin/", "buttongreeter": "admin/", "admin": "admin/",
+    "customcommands": "admin/", "buttongreeter": "admin/", "admin": "admin/", "starglance": "ai/",
 }
 # Names people know, for help cards (`[p]help <category>`). Cogs not listed here use their handbook topic's title
 # when they're the only cog on that page, else their class name.
@@ -92,7 +92,7 @@ COG_NAMES = {
     "claudechat": "AI chat", "geminichat": "Image generation", "gamemanager": "Games", "parlor": "Parlor games",
     "activitystats": "Server stats", "chatchart": "Chat charts", "censord": "Word filter", "antispam": "Spam protection",
     "customcommands": "Custom commands", "buttongreeter": "Welcome flow", "modlog": "Mod log",
-    "clearchannel": "Clear channel", "setupwizard": "Setup wizard",
+    "clearchannel": "Clear channel", "setupwizard": "Setup wizard", "starglance": "Starglance help",
 }
 # The footer hint on help cards: one thing (the butler is the AI chat now, and the home card mentions it).
 HELP_FOOTER = "`{p}help <command>` for details"

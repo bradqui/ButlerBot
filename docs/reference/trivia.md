@@ -1,7 +1,7 @@
 ---
 title: Trivia
 parent: Command reference
-nav_order: 27
+nav_order: 28
 permalink: /reference/trivia/
 ---
 

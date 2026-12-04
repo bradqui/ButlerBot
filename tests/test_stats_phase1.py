@@ -167,7 +167,8 @@ async def main():
     check(block[1] == "your timezone", block)
     r = await st.report_me(brad, alex, 30)
     block = next(l for l in r.lines if l[0].startswith("**Usually around "))
-    check(block[1].endswith(" · America/New_York time") and "your" not in block[1],
+    # (the "then …" hours before it only appear when the seeded messages fall in more than one hour today)
+    check(block[1].split(" · ")[-1] == "America/New_York time" and "your" not in block[1],
           f"staff looking at someone else's: the zone's name: {block}")
     r = await st.report_overview(brad, 7)
     block = next(l for l in r.lines if l[0].startswith("**Busiest on "))

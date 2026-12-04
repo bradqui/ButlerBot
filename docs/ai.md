@@ -21,7 +21,7 @@ ButlerBot chats using Anthropic's Claude and draws pictures with Google's Gemini
 
 **What it can do:**
 - **The bot itself:** ask how to use ButlerBot, or ask it to do something, and it looks up the commands and can run them for you. See [Asking ButlerBot]({{ '/butler/' | relative_url }}); `!butler` is the same conversation as `!ai`.
-- **Attachments:** it reads images, PDFs and text files you attach, or ones in the message you reply to.
+- **Attachments:** it reads images, PDFs and text files you attach, or ones in the message you reply to. It also opens zips (the text files inside, like logs), and reads a long log from its end, where the latest lines are.
 - **Web search:** it searches the web when it needs current information, and lists its sources under the answer.
 - **Tagging people:** it can tag people it talks about. These are highlighted mentions that don't ping anyone.
 
@@ -61,11 +61,26 @@ Or use Gemini directly:
 
 `!draw edit` (or "make it…" right after an image) changes the last image instead of starting over.
 
+## Starglance help
+
+In servers that switch it on, the AI chat is an expert on [Starglance](https://www.starglance.app), an open-source Star Citizen companion app. Ask it anything about Starglance, the same way you'd ask anything else.
+
+- **What it reads:** Starglance's docs (the guide, FAQ and troubleshooting, changelog and hub API), its source code at the latest releases, and its GitHub issues. It answers from those rather than from memory, and links the page it used.
+- **Is it a bug?** When the docs don't settle something, it reads the code for the version you run, says what it found and how sure it is, and checks whether there's already an issue for it.
+- **Your logs:** attach `starglance.log` or a problem-report zip and it reads them.
+- **Help channels:** in a help forum, every post gets an answer. In a help text channel, your question gets its own thread with the answer. Either way, keep talking in that thread without @mentioning ButlerBot.
+  - **Solved** (on its first answer) marks the post solved and closes it.
+  - **Ask a human** pings the server's support team. After that, ButlerBot only answers there when someone @mentions it.
+- Never post invite links, API keys, tokens or your hub's address. ButlerBot will ask you to delete them.
+
+{: .staff }
+> **Setting it up** (admins, `!starglance`): `!starglance support add #help` makes a forum or text channel a help channel (and turns Starglance knowledge on), `!starglance support role @Support` sets who **Ask a human** pings, and `!starglance ai on|off` switches the knowledge itself. In a forum, a tag called **Solved** is added when a post is solved. ButlerBot needs Send Messages in Threads (and Create Public Threads for a text channel). It checks GitHub hourly for new Starglance releases.
+
 ## Limits and costs
 
 - AI use costs real money, so admins may set a **daily limit** per person (`!claude limit`).
   - Mods and admins aren't limited.
-  - Questions about using the bot don't count.
+  - Questions about using the bot don't count. Questions about Starglance do.
   - When you hit it, ButlerBot says so; it resets at midnight UTC.
 - `!claude usage` sends your own usage and estimated cost to your DMs, and puts a ✅ on your command. If your DMs are closed, it's posted in the channel instead.
 

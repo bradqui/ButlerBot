@@ -1,0 +1,14 @@
+{
+    "name": "Starglance",
+    "short": "Starglance help: the AI knows Starglance's docs, code and issues.",
+    "description": "Makes the AI chat an expert on Starglance, an open-source Star Citizen companion app. In servers that turn it on, the AI can look up the docs, read the source code of recent releases and search GitHub issues. Help channels (a forum or a text channel) get every question answered, with Solved and Ask a human buttons.",
+    "end_user_data_statement": "This cog stores each server's settings and, for help threads, who started them and whether they were solved or handed to a person (forgotten after 60 days). Questions are answered by the AI chat cog, which sends them to Anthropic.",
+    "author": ["Quillshot"],
+    "required_cogs": {},
+    "requirements": [],
+    "tags": ["starglance", "support", "ai", "help"],
+    "min_bot_version": "3.5.0",
+    "hidden": false,
+    "disabled": false,
+    "type": "COG"
+}

@@ -29,6 +29,7 @@
 !/data/cogs/CogManager/cogs/parlor/
 !/data/cogs/CogManager/cogs/setupwizard/
 !/data/cogs/CogManager/cogs/speakup/
+!/data/cogs/CogManager/cogs/starglance/
 
 # Never track config data, even inside a cog folder
 settings.json

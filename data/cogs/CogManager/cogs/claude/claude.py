@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import importlib.util
+import inspect
 import io
 import contextlib
 import logging
@@ -8,6 +9,7 @@ import os
 import re
 import sys
 import time
+import zipfile
 from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass, field
@@ -112,6 +114,15 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 MAX_PDF_BYTES = 20 * 1024 * 1024
 MAX_TEXT_BYTES = 100 * 1024
 MAX_ATTACHMENTS = 5
+# Logs bigger than MAX_TEXT_BYTES are read from the end (the latest lines are the ones that matter), up to this size.
+LOG_EXTENSIONS = {".log", ".txt"}
+MAX_LOG_DOWNLOAD = 10 * 1024 * 1024
+# Zips (a Starglance problem report, a folder of logs): the text files inside, newest lines first when cut.
+MAX_ZIP_BYTES = 25 * 1024 * 1024
+MAX_ZIP_MEMBER = 20 * 1024 * 1024    # a member bigger than this unpacked isn't read (no zip bombs)
+MAX_ZIP_FILES = 40
+ZIP_TEXT_BUDGET = 120 * 1024         # characters of text read from one zip in all
+ZIP_FILE_BUDGET = 40 * 1024          # ...and from any one file in it
 
 # ==========================================
 #         IMAGE REQUESTS (Gemini draws)
@@ -333,6 +344,53 @@ class Turn:
     images: List[dict] = field(default_factory=list)    # generate_image calls
     action: Optional[dict] = None   # a run_commands call: {"message", "commands"}
     about_bot: bool = False      # the turn looked up commands or ran them (doesn't count toward the daily limit)
+    looked_up: bool = False      # the turn used any lookup (its links get no preview cards)
+
+
+def text_tail(raw: bytes, limit: int) -> Tuple[str, bool]:
+    """The end of a text file, at most `limit` characters, starting on a whole line. (text, whether it was cut)."""
+    text = raw.decode("utf-8", errors="replace")
+    if len(text) <= limit:
+        return text, False
+    tail = text[-limit:]
+    newline = tail.find("\n")
+    return (tail[newline + 1:] if 0 <= newline < 2000 else tail), True
+
+
+def zip_text(raw: bytes, name: str) -> Optional[str]:
+    """
+    The text files in a zip, for the AI to read: a list of everything in it, then each text file (logs and the like),
+    cut from the start when long so the latest lines stay. None if it isn't a readable zip. Members are read with
+    size limits, and encrypted ones and anything outside TEXT_EXTENSIONS are skipped.
+    """
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(raw))
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return None
+    with archive:
+        members = [i for i in archive.infolist() if not i.is_dir()]
+        listing = [f"- {i.filename} ({max(1, i.file_size // 1024)} KB)" for i in members[:200]]
+        parts = [f"Contents of attached zip {name} ({len(members)} files):", *listing]
+        budget = ZIP_TEXT_BUDGET
+        read = 0
+        for info in members:
+            ext = os.path.splitext(info.filename)[1].lower()
+            if ext not in TEXT_EXTENSIONS or info.flag_bits & 0x1 or budget <= 0 or read >= MAX_ZIP_FILES:
+                continue
+            if info.file_size > MAX_ZIP_MEMBER:
+                parts.append(f"\n{info.filename}: too large to read ({info.file_size // (1024 * 1024)} MB)")
+                continue
+            try:
+                with archive.open(info) as handle:
+                    data = handle.read(MAX_ZIP_MEMBER + 1)
+            except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError, ValueError):
+                continue
+            text, cut = text_tail(data, min(ZIP_FILE_BUDGET, budget))
+            budget -= len(text)
+            read += 1
+            head = f"\n{info.filename}" + (" (only its last part):" if cut else ":")
+            parts += [head, "```", text, "```"]
+    return "\n".join(parts)
 
 
 def one_line(command: str) -> str:
@@ -687,8 +745,25 @@ class ClaudeChat(commands.Cog):
                          "libraries, who owns a game, active sessions and votes, and activity stats); \"me\" means "
                          "the person talking to you.")
         lines += await self._bot_prompt_lines(guild, actions, lookups)
+        lines += await self._cog_prompt_lines(guild)
         lines += ["", f"Today's date is {today} (UTC)."]   # last, so the date changing keeps the rest cached
         return "\n".join(lines)
+
+    async def _cog_prompt_lines(self, guild: discord.Guild) -> List[str]:
+        """
+        Sections other cogs add to the system prompt for this server: a cog method `async guide_prompt_lines(guild)
+        -> List[str]` (Starglance: what the product is and a map of its docs). Keep them stable, for the cache.
+        """
+        lines = []
+        for cog in sorted(self.bot.cogs.values(), key=lambda c: c.qualified_name):
+            hook = getattr(cog, "guide_prompt_lines", None)
+            if hook is None:
+                continue
+            try:
+                lines += list(await hook(guild) or [])
+            except Exception:
+                log.exception("guide_prompt_lines failed in %s", cog.qualified_name)
+        return lines
 
     async def _bot_prompt_lines(self, guild: discord.Guild, actions: bool, lookups: bool = False) -> List[str]:
         """The system prompt's part about the bot itself: what it can do, and how to answer questions about it."""
@@ -795,11 +870,20 @@ class ClaudeChat(commands.Cog):
                     return None, f"`{att.filename}` is too large (PDFs up to 20 MB)"
                 data = base64.standard_b64encode(await att.read()).decode("utf-8")
                 return {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}, None
+            if ctype in ("application/zip", "application/x-zip-compressed") or ext == ".zip":
+                if att.size > MAX_ZIP_BYTES:
+                    return None, f"`{att.filename}` is too large (zips up to 25 MB)"
+                text = await asyncio.to_thread(zip_text, await att.read(), att.filename)
+                if text is None:
+                    return None, f"`{att.filename}` isn't a zip I can open"
+                return {"type": "text", "text": text}, None
             if ctype.startswith("text/") or ext in TEXT_EXTENSIONS:
-                if att.size > MAX_TEXT_BYTES:
+                long_log = ext in LOG_EXTENSIONS and att.size <= MAX_LOG_DOWNLOAD
+                if att.size > MAX_TEXT_BYTES and not long_log:
                     return None, f"`{att.filename}` is too large (text files up to 100 KB)"
-                text = (await att.read()).decode("utf-8", errors="replace")
-                return {"type": "text", "text": f"Contents of attached file {att.filename}:\n```\n{text}\n```"}, None
+                text, cut = text_tail(await att.read(), MAX_TEXT_BYTES)
+                label = f"{att.filename} (only its last part)" if cut else att.filename
+                return {"type": "text", "text": f"Contents of attached file {label}:\n```\n{text}\n```"}, None
         except discord.HTTPException:
             return None, f"couldn't download `{att.filename}`"
         return None, f"`{att.filename}` isn't a file type I can read"
@@ -1009,7 +1093,8 @@ class ClaudeChat(commands.Cog):
             sent = []
             if reply.strip():
                 # Answers about the bot often end with a handbook link; don't let Discord add a preview card.
-                sent += await self._send(message, channel, reply.strip(), view=view, suppress_embeds=turn.about_bot)
+                sent += await self._send(message, channel, reply.strip(), view=view,
+                                         suppress_embeds=turn.about_bot or turn.looked_up)
                 if view is not None:
                     view.message = sent[-1]
 
@@ -1029,6 +1114,7 @@ class ClaudeChat(commands.Cog):
             self._remember_answers(sent, key, owner_id, session.generation)
             if not turn.about_bot:
                 await self._count_request(message.author)
+            await self._after_answer(message, channel, sent)
 
         # Outside the lock, so waiting for a confirmation doesn't hold up the conversation.
         if pending is not None:
@@ -1055,7 +1141,7 @@ class ClaudeChat(commands.Cog):
         info = MODELS[model]
         web_search = info.web_search and await self.config.guild(member.guild).web_search()
         images = self._image_generator() is not None
-        lookups = self._lookup_tools()
+        lookups = self._lookup_tools(member.guild)
         commands_tool = await self._commands_tool(member.guild)
         kwargs = {
             "model": model,
@@ -1085,12 +1171,16 @@ class ClaudeChat(commands.Cog):
 
         # Lookups get real results within this turn only; session history keeps just the final text.
         answered_here = set(lookups) | {COMMANDS_TOOL_NAME}
+        # A cog can allow more rounds (reading code takes several) and say its lookups count toward the daily
+        # limit (questions about a product aren't questions about the bot).
+        max_rounds = max([MAX_LOOKUP_ROUNDS] + [getattr(cog, "GUIDE_ROUNDS", 0) for _, cog in lookups.values()])
+        counted = {name for name, (_, cog) in lookups.items() if getattr(cog, "GUIDE_COUNTS", False)}
         messages = list(session.messages)
         blocks = []
         totals = dict(EMPTY_USAGE)
         response = None
         lookup_rounds = 0
-        for _ in range(MAX_PAUSE_CONTINUATIONS + MAX_LOOKUP_ROUNDS + 1):
+        for _ in range(MAX_PAUSE_CONTINUATIONS + max_rounds + 1):
             response = await client.beta.messages.create(messages=messages, **kwargs)
             for k, v in self._usage_from(response, model).items():
                 totals[k] += v
@@ -1100,7 +1190,7 @@ class ClaudeChat(commands.Cog):
                 messages = messages + [{"role": "assistant", "content": response.content}]
                 continue
             calls = [b for b in response.content if b.type == "tool_use"]
-            if (response.stop_reason == "tool_use" and calls and lookup_rounds < MAX_LOOKUP_ROUNDS
+            if (response.stop_reason == "tool_use" and calls and lookup_rounds < max_rounds
                     and all(c.name in answered_here for c in calls)):
                 lookup_rounds += 1
                 results = await self._run_lookups(calls, lookups, member)
@@ -1115,8 +1205,9 @@ class ClaudeChat(commands.Cog):
         if response.stop_reason == "refusal":
             return turn
         # Looking up commands or server data, or running commands, makes it a question about the bot.
-        turn.about_bot = any(b.type == "tool_use" and (b.name in answered_here or b.name == GUIDE_ACTION_TOOL["name"])
-                             for b in blocks)
+        turn.about_bot = any(b.type == "tool_use" and b.name not in counted
+                             and (b.name in answered_here or b.name == GUIDE_ACTION_TOOL["name"]) for b in blocks)
+        turn.looked_up = any(b.type == "tool_use" and b.name in answered_here for b in blocks)
 
         # Image requests and commands to run are acted on instead of sending tool results back, which saves a
         # second API call. A max_tokens stop can truncate a tool input, so don't act on calls from a cut-off turn.
@@ -1314,6 +1405,60 @@ class ClaudeChat(commands.Cog):
         """
         role = getattr(guild, "self_role", None)
         return rf"<@!?{self.bot.user.id}>" + (rf"|<@&{role.id}>" if role is not None else "")
+
+    async def _cog_claim(self, message: discord.Message) -> Optional[str]:
+        """
+        A cog method `async guide_claims_message(message) -> Optional[str]` can say "answer" (the AI answers it in
+        this thread's conversation without an @mention: Starglance's help threads) or "skip" (the cog handles it
+        itself and calls `answer()`). None means the usual rules.
+        """
+        for cog in self.bot.cogs.values():
+            hook = getattr(cog, "guide_claims_message", None)
+            if hook is None:
+                continue
+            try:
+                claim = await hook(message)
+            except Exception:
+                log.exception("guide_claims_message failed in %s", cog.qualified_name)
+                continue
+            if claim in ("answer", "skip"):
+                return claim
+        return None
+
+    async def _after_answer(self, message: discord.Message, channel, sent: List[discord.Message]):
+        """Tell cogs with `async guide_answered(message, channel, sent)` about an answer (Starglance adds buttons)."""
+        if not sent:
+            return
+        for cog in self.bot.cogs.values():
+            hook = getattr(cog, "guide_answered", None)
+            if hook is None:
+                continue
+            try:
+                await hook(message, channel, sent)
+            except Exception:
+                log.exception("guide_answered failed in %s", cog.qualified_name)
+
+    async def answer(self, message: discord.Message, channel) -> bool:
+        """
+        Answer `message` in `channel` (a thread another cog made for it, like Starglance's help channels), in that
+        thread's conversation, with the same checks as an @mention. Returns whether it was answered.
+        """
+        guild = message.guild
+        if guild is None or await self.bot.cog_disabled_in_guild(self, guild):
+            return False
+        if not await self.bot.ignored_channel_or_guild(message):
+            return False
+        if not await self.bot.allowed_by_whitelist_blacklist(message.author):
+            return False
+        ctx = await self.bot.get_context(message)
+        try:
+            if not await self.ai.can_run(ctx):
+                return False
+        except commands.CommandError:
+            return False
+        prompt = re.sub(self._bot_mention(guild), "", message.content).strip()
+        await self._respond(message, prompt, f"THREAD_{channel.id}", channel=channel)
+        return True
 
     async def _game_takes(self, message: discord.Message, text: str, *, command: bool) -> bool:
         """
@@ -1831,17 +1976,24 @@ class ClaudeChat(commands.Cog):
 
     # ---------- read-only lookups offered by other cogs ----------
 
-    def _lookup_tools(self) -> Dict[str, Tuple[dict, commands.Cog]]:
+    def _lookup_tools(self, guild: Optional[discord.Guild] = None) -> Dict[str, Tuple[dict, commands.Cog]]:
         """
-        Tools other cogs offer the AI for looking things up. A cog provides `guide_tools()`, which returns
-        Anthropic tool definitions, and `async guide_call_tool(name, args, asker) -> str` to answer them.
+        Tools other cogs offer the AI for looking things up. A cog provides `guide_tools()` (or
+        `guide_tools(guild)`, to offer them only in some servers), which returns Anthropic tool definitions, and
+        `async guide_call_tool(name, args, asker) -> str` to answer them. Optional cog attributes: `GUIDE_ROUNDS`
+        (lookup rounds it may need per answer), `GUIDE_RESULT_CHARS` (longest result) and `GUIDE_COUNTS` (its
+        lookups count toward the daily limit).
         """
         found = {}
         for cog in sorted(self.bot.cogs.values(), key=lambda c: c.qualified_name):
             if not (hasattr(cog, "guide_tools") and hasattr(cog, "guide_call_tool")):
                 continue
             try:
-                tools = cog.guide_tools()
+                try:
+                    takes_guild = bool(inspect.signature(cog.guide_tools).parameters)
+                except (TypeError, ValueError):
+                    takes_guild = False
+                tools = cog.guide_tools(guild) if takes_guild else cog.guide_tools()
             except Exception:
                 log.exception("guide_tools failed in %s", cog.qualified_name)
                 continue
@@ -1862,7 +2014,8 @@ class ClaudeChat(commands.Cog):
                     output = await self._commands_result(member, args)
                 else:
                     _, cog = lookups[call.name]
-                    output = str(await cog.guide_call_tool(call.name, args, member))[:8000]
+                    output = str(await cog.guide_call_tool(call.name, args, member))
+                    output = output[:getattr(cog, "GUIDE_RESULT_CHARS", 8000)]
                 results.append({"type": "tool_result", "tool_use_id": call.id, "content": output})
             except Exception:
                 log.exception("Lookup %s failed", call.name)
@@ -1972,9 +2125,13 @@ class ClaudeChat(commands.Cog):
         if not message.content and not message.attachments:
             return
 
+        # Another cog may want this one answered (Starglance's help threads), or handle it itself.
+        claim = await self._cog_claim(message)
+        if claim == "skip":
+            return
         ref = message.reference
         entry = self._answers.get(ref.message_id) if ref is not None and ref.message_id else None
-        in_ai_thread = message.channel.id in self._threads
+        in_ai_thread = message.channel.id in self._threads or claim == "answer"
         mention = self._bot_mention(message.guild)
         # Replies count as mentions too, so only a typed @mention in a fresh message counts here.
         asked = ref is None and not in_ai_thread and re.search(mention, message.content) is not None
@@ -1983,7 +2140,8 @@ class ClaudeChat(commands.Cog):
         reply_to_bot = (entry is None and not in_ai_thread and ref is not None
                         and isinstance(ref.resolved, discord.Message) and ref.resolved.author.id == self.bot.user.id)
         mentioned = self.bot.user in message.mentions or re.search(mention, message.content) is not None
-        if entry is None and not (in_ai_thread and mentioned) and not asked and not reply_to_bot:
+        if (claim != "answer" and entry is None and not (in_ai_thread and mentioned) and not asked
+                and not reply_to_bot):
             return
 
         if await self.bot.cog_disabled_in_guild(self, message.guild):
@@ -1996,7 +2154,9 @@ class ClaudeChat(commands.Cog):
         if await self._game_takes(message, re.sub(mention, "", message.content).strip(), command=False):
             return
 
-        if entry is not None:
+        if claim == "answer":
+            key, owner_id, command = f"THREAD_{message.channel.id}", None, self.ai
+        elif entry is not None:
             key, owner_id, _ = entry
             command = self.ai
         elif in_ai_thread:

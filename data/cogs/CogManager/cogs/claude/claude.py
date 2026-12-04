@@ -1031,7 +1031,8 @@ class ClaudeChat(commands.Cog):
             try:
                 # No "typing…" for replies we might ignore; it would look like an answer that never came.
                 async with (contextlib.nullcontext() if may_stay_silent else channel.typing()):
-                    turn = await self._call_claude(client, model, session, message.author, actions=actions)
+                    turn = await self._call_claude(client, model, session, message.author, actions=actions,
+                                                    channel=channel)
             except Exception as e:
                 if session.messages and session.messages[-1] is user_turn:
                     session.messages.pop()
@@ -1137,7 +1138,7 @@ class ClaudeChat(commands.Cog):
                 log.exception("Couldn't record an unanswered question about the bot")
 
     async def _call_claude(self, client: anthropic.AsyncAnthropic, model: str, session: Session,
-                           member: discord.Member, *, actions: bool = False) -> Turn:
+                           member: discord.Member, *, actions: bool = False, channel=None) -> Turn:
         info = MODELS[model]
         web_search = info.web_search and await self.config.guild(member.guild).web_search()
         images = self._image_generator() is not None
@@ -1193,7 +1194,7 @@ class ClaudeChat(commands.Cog):
             if (response.stop_reason == "tool_use" and calls and lookup_rounds < max_rounds
                     and all(c.name in answered_here for c in calls)):
                 lookup_rounds += 1
-                results = await self._run_lookups(calls, lookups, member)
+                results = await self._run_lookups(calls, lookups, member, channel)
                 messages = messages + [{"role": "assistant", "content": response.content},
                                        {"role": "user", "content": results}]
                 continue
@@ -2004,7 +2005,7 @@ class ClaudeChat(commands.Cog):
         return found
 
     async def _run_lookups(self, calls, lookups: Dict[str, Tuple[dict, commands.Cog]],
-                           member: discord.Member) -> List[dict]:
+                           member: discord.Member, channel=None) -> List[dict]:
         """Answer lookup tool calls: bot_commands, and other cogs' guide tools. Returns tool_result blocks."""
         results = []
         for call in calls:
@@ -2014,7 +2015,13 @@ class ClaudeChat(commands.Cog):
                     output = await self._commands_result(member, args)
                 else:
                     _, cog = lookups[call.name]
-                    output = str(await cog.guide_call_tool(call.name, args, member))
+                    hook = cog.guide_call_tool
+                    try:   # a cog may also want the channel the conversation is in (`channel=`)
+                        wants_channel = "channel" in inspect.signature(hook).parameters
+                    except (TypeError, ValueError):
+                        wants_channel = False
+                    output = str(await (hook(call.name, args, member, channel=channel) if wants_channel
+                                        else hook(call.name, args, member)))
                     output = output[:getattr(cog, "GUIDE_RESULT_CHARS", 8000)]
                 results.append({"type": "tool_result", "tool_use_id": call.id, "content": output})
             except Exception:

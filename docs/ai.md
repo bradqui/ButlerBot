@@ -68,6 +68,7 @@ In servers that switch it on, the AI chat is an expert on [Starglance](https://w
 - **What it reads:** Starglance's docs (the guide, FAQ and troubleshooting, changelog and hub API), its source code at the latest releases, and its GitHub issues. It answers from those rather than from memory, and links the page it used.
 - **Is it a bug?** When the docs don't settle something, it reads the code for the version you run, says what it found and how sure it is, and checks whether there's already an issue for it.
 - **Your logs:** attach `starglance.log` or a problem-report zip and it reads them.
+- **Bug reports:** when it's very likely a bug that nobody has reported yet, it offers to send a report to the team. Say yes and it writes one up from the conversation (your version, what happened, how to see it, the relevant log lines), with invite links, keys, hub addresses and the like taken out. Staff review it, and if they file it as a GitHub issue, ButlerBot tells you here with the link.
 - **Help channels:** in a help forum, every post gets an answer. In a help text channel, your question gets its own thread with the answer. Either way, keep talking in that thread without @mentioning ButlerBot.
   - **Solved** (on its first answer) marks the post solved and closes it.
   - **Ask a human** pings the server's support team. After that, ButlerBot only answers there when someone @mentions it.
@@ -96,6 +97,9 @@ Where it's offered, an org can ask for its own Starglance hub, hosted on our ser
 
 {: .staff }
 > **Hosting staff:** `!starglance hosting setup #desk #staff` posts the front-desk card in a read-only channel and sends requests to a staff-only channel, each as a card with **Approve**, **Ask a question** and **Deny**. **Approve** has Spaceport create the hub and sends the link; if that fails, the card says why with **Try again**. `!starglance hosting role @Role` sets who's pinged and can approve (admins always can), `!starglance hosting terms` shows or sets the terms (type them or attach a `.txt`; `reset` for the starter draft), `!starglance hosting queue` lists what's waiting, and `!starglance hosting` shows the settings and whether Spaceport is connected. The bot owner connects Spaceport with `!set api spaceport key,<provisioning key>` (Spaceport's README, "Provisioning").
+
+{: .staff }
+> **Bug reports** (admins): `!starglance issues #channel` sends the AI's reports to a staff channel (and turns the feature on; leave the channel out to turn it off). Each is a card with **File it** (opens a public GitHub issue in the bug form's layout, labelled `bug`), **Edit** (title, what happened, steps, version, channel and patch) and **Reject** (with an optional reason the reporter is told). The support role is pinged for each, and support staff (that role, Manage Threads, or mods) handle them. A person can send three a day. Filing needs a GitHub token with **Issues: write** on the Starglance repo: the bot owner sets it with `!set api github token,<token>`.
 
 {: .staff }
 > **Setting it up** (admins, `!starglance`): `!starglance support add #help` makes a forum or text channel a help channel (and turns Starglance knowledge on), `!starglance support role @Support` sets who **Ask a human** pings, and `!starglance ai on|off` switches the knowledge itself. In a forum, a tag called **Solved** is added when a post is solved. ButlerBot needs Send Messages in Threads (and Create Public Threads for a text channel). It checks GitHub hourly for new Starglance releases.

@@ -178,6 +178,16 @@ Where op cards go (leave the channel out to stop posting them).
 
 The role pinged 30 minutes before an op starts (leave it out to ping nobody then).
 
+<a id="starglance-issues"></a>
+### !starglance issues
+
+`!starglance issues [channel]`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Where the AI's bug reports go for staff to review (leave the channel out to stop them). Staff file them as
+GitHub issues from there; the support role is pinged for each.
+
 <a id="starglance-support"></a>
 ### !starglance support
 

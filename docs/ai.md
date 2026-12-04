@@ -86,6 +86,17 @@ A server can be connected to its org's Starglance hub (the fleet page). Then:
 {: .staff }
 > **Connecting a hub** (admins): make an API key on the fleet page (your name → Admin → Integrations) with the **read** scope, plus **invites** if you want `!fleet invite`. Then `!starglance hub connect` opens a private form for the hub's address and the key; the key never shows in chat. `!starglance hub ops #channel` picks where op cards go, `!starglance hub role @Role` who hears about ops 30 minutes before, and `!starglance hub alerts #channel` turns on short alerts when someone's downed or loses a ship (off by default). `!fleet invite @member` DMs someone a single-use invite that lasts 7 days. `!starglance hub disconnect` forgets the key. For `/fleet`, the bot owner runs `!slash enable fleet` and `!slash sync`.
 
+### Hosting your org's hub
+
+Where it's offered, an org can ask for its own Starglance hub, hosted on our server, from the hosting channel:
+
+1. Press **Request a hub** and fill in the form: your org's name, the address you'd like (`myorg` becomes `myorg.starglance.app`), roughly how many members, its RSI page if it has one, and that you agree to the hosting terms (**Read the terms** shows them). The form says at once if the address is taken or can't be used, and keeps what you typed.
+2. Staff look at it. They may ask you a question by DM: press **Reply** to answer.
+3. Once it's approved, the hub is made right away and ButlerBot DMs you its address and a setup link that makes you its first admin. It works once, and only until the hub restarts: if it stops working, press **Get a new link**. (With DMs closed, it comes in a private thread instead.)
+
+{: .staff }
+> **Hosting staff:** `!starglance hosting setup #desk #staff` posts the front-desk card in a read-only channel and sends requests to a staff-only channel, each as a card with **Approve**, **Ask a question** and **Deny**. **Approve** has Spaceport create the hub and sends the link; if that fails, the card says why with **Try again**. `!starglance hosting role @Role` sets who's pinged and can approve (admins always can), `!starglance hosting terms` shows or sets the terms (type them or attach a `.txt`; `reset` for the starter draft), `!starglance hosting queue` lists what's waiting, and `!starglance hosting` shows the settings and whether Spaceport is connected. The bot owner connects Spaceport with `!set api spaceport key,<provisioning key>` (Spaceport's README, "Provisioning").
+
 {: .staff }
 > **Setting it up** (admins, `!starglance`): `!starglance support add #help` makes a forum or text channel a help channel (and turns Starglance knowledge on), `!starglance support role @Support` sets who **Ask a human** pings, and `!starglance ai on|off` switches the knowledge itself. In a forum, a tag called **Solved** is added when a post is solved. ButlerBot needs Send Messages in Threads (and Create Public Threads for a text channel). It checks GitHub hourly for new Starglance releases.
 

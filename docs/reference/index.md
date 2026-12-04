@@ -50,6 +50,6 @@ Right-click a message (long-press on mobile) → **Apps**. Only you see the resu
 | [Permissions]({{ '/reference/permissions/' | relative_url }}) | Customise permissions for commands and cogs. | 12 |
 | [SetupWizard]({{ '/reference/setupwizard/' | relative_url }}) | A guided setup for new servers: `!setup` walks admins through every part of ButlerBot. | 1 |
 | [SpeakUp]({{ '/reference/speakup/' | relative_url }}) | The bot chiming in when it can help: times, Steam links, link summaries, command mistakes, and reminders. | 9 |
-| [Starglance]({{ '/reference/starglance/' | relative_url }}) | Starglance help: the AI knows Starglance's docs and code, and help channels get answers. | 17 |
+| [Starglance]({{ '/reference/starglance/' | relative_url }}) | Starglance help: the AI knows Starglance's docs and code, and help channels get answers. | 22 |
 | [Trivia]({{ '/reference/trivia/' | relative_url }}) | Play trivia with friends! | 17 |
 | [Warnings]({{ '/reference/warnings/' | relative_url }}) | Warn misbehaving users and take automated actions. | 20 |

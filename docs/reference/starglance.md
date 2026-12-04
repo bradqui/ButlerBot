@@ -77,6 +77,53 @@ Starglance help: what the AI knows about Starglance, and the help channels it an
 
 Turn the AI's Starglance knowledge (docs, code and GitHub issues) on or off in this server.
 
+<a id="starglance-hosting"></a>
+### !starglance hosting
+
+`!starglance hosting`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Hosting requests: orgs ask for a Starglance hub, staff approve, and Spaceport creates it.
+
+<a id="starglance-hosting-queue"></a>
+### !starglance hosting queue
+
+`!starglance hosting queue`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Hosting requests still waiting, with links to their cards.
+
+<a id="starglance-hosting-role"></a>
+### !starglance hosting role
+
+`!starglance hosting role [role]`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Who handles hosting requests: pinged for each one, and can approve (admins always can).
+
+<a id="starglance-hosting-setup"></a>
+### !starglance hosting setup
+
+`!starglance hosting setup <desk> <staff>`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Post the front-desk card (Request a hub, Read the terms) in `desk`, and send requests to `staff` (a channel
+only staff can see). Make the desk read-only for members so the card stays on top.
+
+<a id="starglance-hosting-terms"></a>
+### !starglance hosting terms
+
+`!starglance hosting terms [text]`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Show the hosting terms, set them (type them, or attach a .txt file), or `reset` them to the starter draft.
+Requesters must agree to them.
+
 <a id="starglance-hub"></a>
 ### !starglance hub
 

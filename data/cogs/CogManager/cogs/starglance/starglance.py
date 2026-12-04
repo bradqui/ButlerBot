@@ -24,6 +24,13 @@ API key with the read scope, plus invites for `[p]fleet invite`). ButlerBot foll
 - posts short alerts (downed, ship lost) in an alerts channel, if one is set;
 - answers `[p]fleet` / `/fleet` (who's on) and `[p]ops`, and gives the AI chat starglance_fleet and starglance_ops.
 The hub client and the card helpers are in hub.py.
+
+Hosting requests (2026-12-04). A front-desk card (`[p]starglance hosting setup #desk #staff`) has Request a hub and
+Read the terms. The request form (org name, address, size, RSI page, and agreeing to the terms) is checked against
+Spaceport's rules and what's taken, then lands in the staff channel as a card with Approve, Ask a question and
+Deny. Approve has Spaceport create the hub at once (its provisioning API, on its Docker network; hosting.py) and
+DMs the requester the single-use setup link (a private thread if their DMs are closed), with a Get a new link
+button for when the hub restarted before they used it.
 """
 
 import asyncio
@@ -67,16 +74,18 @@ def _load_butlerui():
     return module
 
 
-def _load_hub():
-    """hub.py, next to this file (loaded by path, like butlerui, so the tests can load it the same way)."""
-    spec = importlib.util.spec_from_file_location("starglance_hub_link", Path(__file__).resolve().parent / "hub.py")
+def _load_sibling(name: str):
+    """A module next to this file (loaded by path, like butlerui, so the tests can load it the same way)."""
+    path = Path(__file__).resolve().parent / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"starglance_{name}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
 ui = _load_butlerui()
-hublib = _load_hub()
+hublib = _load_sibling("hub")
+hostlib = _load_sibling("hosting")
 log = logging.getLogger("red.starglance")
 
 
@@ -135,6 +144,12 @@ OPS_POLL_MINUTES = 5              # signups have no events: cards of open ops ar
 OP_KEEP_DAYS = 14                 # finished ops' card records are forgotten after this
 ALERT_GAP_SECONDS = 120           # the same alert about the same person, at most this often
 HUB_RETRY_SECONDS = 1800          # after the hub refuses the key
+
+# Hosting requests
+PROVISION_WAIT_SECONDS = 300      # how long a new hub may take to come up
+PROVISION_POLL_SECONDS = 5
+PROVISION_BUSY_TRIES = 30         # Spaceport runs one action at a time: wait for it this many times (10 s apart)
+TERMS_MAX = 6000
 FLEET_TOOL = {
     "name": "starglance_fleet",
     "description": (
@@ -560,6 +575,32 @@ class HelpButton(discord.ui.DynamicItem[discord.ui.Button],
             await cog.on_help_button(interaction, self.action, self.tid)
 
 
+class HostButton(discord.ui.DynamicItem[discord.ui.Button],
+                 template=r"sg:host:(?P<action>[a-z]+):(?P<gid>[0-9]+)(?::(?P<rid>[0-9a-f]{8}))?"):
+    """Hosting buttons: the front desk's, the staff card's and the requester's (in DMs: so the guild is in the ID)."""
+    LOOKS = {"request": ("Request a hub", discord.ButtonStyle.primary), "terms": ("Read the terms", None),
+             "approve": ("Approve", discord.ButtonStyle.primary), "ask": ("Ask a question", None),
+             "deny": ("Deny", None), "retry": ("Try again", discord.ButtonStyle.primary),
+             "showlink": ("Show setup link", None), "reply": ("Reply", discord.ButtonStyle.primary),
+             "link": ("Get a new link", None)}
+
+    def __init__(self, action: str, gid: int, rid: Optional[str] = None):
+        label, style = self.LOOKS.get(action, (action, None))
+        custom = f"sg:host:{action}:{gid}" + (f":{rid}" if rid else "")
+        super().__init__(discord.ui.Button(label=label, style=style or discord.ButtonStyle.secondary,
+                                           custom_id=custom))
+        self.action, self.gid, self.rid = action, int(gid), rid
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["action"], int(match["gid"]), match["rid"])
+
+    async def callback(self, interaction: discord.Interaction):
+        cog = interaction.client.get_cog("Starglance")
+        if cog is not None:
+            await cog.on_host_button(interaction, self.action, self.gid, self.rid)
+
+
 def help_view(tid: int, *, human: bool = True) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
     view.add_item(HelpButton("solved", tid))
@@ -597,7 +638,8 @@ class Starglance(commands.Cog):
         self.config = Config.get_conf(self, identifier=6203948175, force_registration=True)
         self.config.register_guild(ai=False, support_channels=[], human_role=None, threads={},
                                    hub={}, hub_error=None, hub_last_t=0, hub_links={}, hub_ops={},
-                                   ops_channel=None, ops_role=None, alerts_channel=None)
+                                   ops_channel=None, ops_role=None, alerts_channel=None,
+                                   hosting={}, host_requests={})
         self.root = cog_data_path(self) / "source"
         self.index: dict = {}                   # what's on disk: {"releases": [...], "main": {...}, "checked": iso}
         self.docs: Dict[str, Page] = {}
@@ -614,9 +656,12 @@ class Starglance(commands.Cog):
         self._fleet_cache: Dict[int, Tuple[float, dict]] = {}
         self._op_locks: Dict[Tuple[int, int], asyncio.Lock] = {}
         self._alerted: Dict[Tuple[int, str, str], float] = {}
+        # hosting
+        self._drafts: Dict[Tuple[int, int], dict] = {}       # (guild, user): what they typed, if it was refused
+        self._provisioning: Dict[Tuple[int, str], asyncio.Task] = {}
 
     async def cog_load(self):
-        self.bot.add_dynamic_items(HelpButton)
+        self.bot.add_dynamic_items(HelpButton, HostButton)
         for gid, data in (await self.config.all_guilds()).items():
             if data.get("ai"):
                 self._on.add(gid)
@@ -625,6 +670,9 @@ class Starglance(commands.Cog):
             hub = data.get("hub") or {}
             if hub.get("url") and hub.get("key"):
                 self._start_hub(gid, hub["url"], hub["key"])
+            for rid, req in (data.get("host_requests") or {}).items():
+                if req.get("state") == "creating":   # a restart while Spaceport was making it: pick it up again
+                    self._start_provision(gid, rid)
         await asyncio.to_thread(self._load_local)
         self.refresh_loop.start()
         self.ops_loop.start()
@@ -632,7 +680,9 @@ class Starglance(commands.Cog):
     async def cog_unload(self):
         self.refresh_loop.cancel()
         self.ops_loop.cancel()
-        self.bot.remove_dynamic_items(HelpButton)
+        self.bot.remove_dynamic_items(HelpButton, HostButton)
+        for task in self._provisioning.values():
+            task.cancel()
         for gid in list(self._hubs):
             await self._stop_hub(gid)
 
@@ -1477,6 +1527,458 @@ class Starglance(commands.Cog):
                        hint="Delete the key on the fleet page too: your name → Admin → Integrations.")
 
     # ==========================================
+    #              HOSTING REQUESTS
+    # ==========================================
+
+    async def spaceport(self) -> Optional["hostlib.SpaceportClient"]:
+        """Spaceport's provisioning API, from Red's shared token `spaceport` (key, and url if not the default)."""
+        try:
+            tokens = await self.bot.get_shared_api_tokens("spaceport")
+        except Exception:
+            tokens = {}
+        key = (tokens or {}).get("key")
+        return hostlib.SpaceportClient(tokens.get("url") or hostlib.DEFAULT_SPACEPORT_URL, key) if key else None
+
+    async def _domain(self, guild: discord.Guild) -> str:
+        return (await self.config.guild(guild).hosting()).get("domain") or "starglance.app"
+
+    async def is_hosting_staff(self, member) -> bool:
+        perms = getattr(member, "guild_permissions", None)   # a server member (not a DM's user)
+        if perms is None or getattr(member, "guild", None) is None:
+            return False
+        if getattr(perms, "manage_guild", False) or getattr(perms, "administrator", False):
+            return True
+        if await self.bot.is_admin(member):
+            return True
+        role_id = (await self.config.guild(member.guild).hosting()).get("role")
+        return bool(role_id) and any(r.id == role_id for r in member.roles)
+
+    async def terms_text(self, guild: discord.Guild) -> str:
+        prefix = (await self.bot.get_valid_prefixes(guild))[0]
+        text = (await self.config.guild(guild).hosting()).get("terms") or hostlib.DEFAULT_TERMS
+        return text.replace("[p]", prefix)
+
+    async def desk_view(self, guild: discord.Guild) -> ui.CardView:
+        domain = await self._domain(guild)
+        return ui.CardView(ui.card(
+            f"Get your org its own Starglance hub at **yourorg.{domain}**, hosted here for free.",
+            ui.two_line("**How it works**", "Ask with the button below. Staff look at each request; once it's "
+                        "approved the hub is made right away, and you get the link to set it up by DM."),
+            ui.two_line("**What you need**", "A Star Citizen org (its RSI page helps), and to agree to the "
+                        "hosting terms. Whoever asks becomes the hub's first admin."),
+            [HostButton("request", guild.id), HostButton("terms", guild.id)],
+            title=f"{TOPIC} Host your org's Starglance hub", color=ui.BRAND,
+            footer="Questions about hosting? Ask in the help channel."))
+
+    async def request_view(self, guild: discord.Guild, req: dict) -> ui.CardView:
+        member = guild.get_member(req["user"])
+        joined = getattr(member, "joined_at", None)
+        blocks = hostlib.request_blocks(req, await self._domain(guild), member, joined)
+        state, rid, gid = req.get("state"), req["id"], guild.id
+        buttons = {"pending": [HostButton("approve", gid, rid), HostButton("ask", gid, rid),
+                               HostButton("deny", gid, rid)],
+                   "failed": [HostButton("retry", gid, rid), HostButton("deny", gid, rid)]}.get(state, [])
+        if state == "approved" and not req.get("delivered"):
+            buttons = [HostButton("showlink", gid, rid)]
+        color = {"pending": ui.ATTENTION, "failed": ui.ATTENTION, "creating": ui.BRAND, "approved": ui.SUCCESS}.get(
+            state, ui.MUTED)
+        footer = "Staff only · Approve creates the hub at once" if state == "pending" else "Staff only"
+        return ui.CardView(ui.card(*blocks, ui.SEPARATOR if buttons else None, buttons or None,
+                                   title=f"{TOPIC} Hosting request: {ui.truncate(req['name'], 80)}",
+                                   color=color, footer=footer))
+
+    async def _save_request(self, guild: discord.Guild, req: dict):
+        async with self.config.guild(guild).host_requests() as reqs:
+            reqs[req["id"]] = req
+
+    async def _request(self, guild: discord.Guild, rid: Optional[str]) -> Optional[dict]:
+        return (await self.config.guild(guild).host_requests()).get(rid or "")
+
+    async def _redraw_request(self, guild: discord.Guild, req: dict):
+        card = req.get("card") or {}
+        channel = guild.get_channel_or_thread(card.get("channel") or 0)
+        if channel is None:
+            return
+        try:
+            await channel.get_partial_message(card["message"]).edit(view=await self.request_view(guild, req),
+                                                                   allowed_mentions=ui.NO_PINGS)
+        except discord.HTTPException as e:
+            log.debug("Couldn't redraw hosting request %s: %s", req["id"], e)
+
+    async def _drop_ping(self, guild: discord.Guild, req: dict):
+        if not req.get("ping"):
+            return
+        channel = guild.get_channel_or_thread((req.get("card") or {}).get("channel") or 0)
+        try:
+            if channel is not None:
+                await channel.get_partial_message(req["ping"]).delete()
+        except discord.HTTPException:
+            pass
+        req["ping"] = None
+
+    def _card_link(self, guild: discord.Guild, req: dict) -> str:
+        card = req.get("card") or {}
+        return f"https://discord.com/channels/{guild.id}/{card.get('channel')}/{card.get('message')}"
+
+    async def on_host_button(self, interaction: discord.Interaction, action: str, gid: int, rid: Optional[str]):
+        guild = interaction.guild or self.bot.get_guild(gid)
+        if guild is None:
+            return await ui.respond(interaction, ui.line(ui.ASK, "I can't find that server any more."))
+        if action == "request":
+            return await self.open_request(interaction, guild)
+        if action == "terms":
+            pages = ui.split_text(await self.terms_text(guild), 1900)
+            await interaction.response.send_message(pages[0], ephemeral=True, allowed_mentions=ui.NO_PINGS)
+            for page in pages[1:]:
+                await interaction.followup.send(page, ephemeral=True, allowed_mentions=ui.NO_PINGS)
+            return
+        req = await self._request(guild, rid)
+        if req is None:
+            return await ui.respond(interaction, ui.line(ui.ASK, "I can't find that request any more."))
+        if action in ("reply", "link"):
+            if interaction.user.id != req["user"]:
+                return await ui.respond(interaction, "🔒 That's for the person who asked.")
+            if action == "reply":
+                return await interaction.response.send_modal(TextFormModal(
+                    "Answer the question", "Your answer", (req.get("qa") or [{}])[-1].get("q", "")[:100],
+                    1000, lambda i, text: self.answer_question(i, guild, rid, text)))
+            return await self.send_fresh_link(interaction, guild, req)
+        if not await self.is_hosting_staff(interaction.user):
+            return await ui.respond(interaction, "🔒 Only hosting staff can do that.")
+        if action in ("approve", "retry"):
+            if req.get("state") not in ("pending", "failed"):
+                return await ui.respond(interaction, f"⚠️ It's {req.get('state')} already.")
+            req.update(state="creating", by=interaction.user.id, error=None)
+            await self._save_request(guild, req)
+            await interaction.response.edit_message(view=await self.request_view(guild, req),
+                                                    allowed_mentions=ui.NO_PINGS)
+            self._start_provision(guild.id, rid)
+            return
+        if action == "deny":
+            if req.get("state") not in ("pending", "failed"):
+                return await ui.respond(interaction, f"⚠️ It's {req.get('state')} already.")
+            return await interaction.response.send_modal(TextFormModal(
+                f"Deny {ui.truncate(req['name'], 30)}", "Why (they're told this)", "Optional", 300,
+                lambda i, text: self.deny_request(i, guild, rid, text), required=False))
+        if action == "ask":
+            return await interaction.response.send_modal(TextFormModal(
+                "Ask the requester", "Your question (sent to them by DM)", "What's your org about?", 500,
+                lambda i, text: self.ask_question(i, guild, rid, text)))
+        if action == "showlink":
+            return await self.send_fresh_link(interaction, guild, req, staff=True)
+
+    # ---------- asking ----------
+
+    async def open_request(self, interaction: discord.Interaction, guild: discord.Guild):
+        conf = await self.config.guild(guild).hosting()
+        if not conf.get("staff"):
+            return await ui.respond(interaction, ui.line(ui.WARN, "Hosting requests aren't set up yet."))
+        mine = [r for r in (await self.config.guild(guild).host_requests()).values()
+                if r["user"] == interaction.user.id and r.get("state") in hostlib.OPEN_STATES]
+        if mine:
+            return await ui.respond(interaction, ui.line(
+                "⏳", f"Your request for **{discord.utils.escape_markdown(mine[0]['name'])}** is still waiting.",
+                hint="Staff will reply by DM."))
+        client = await self.spaceport()
+        if client is not None:
+            try:
+                check = await client.check("x")
+                if check.get("full"):
+                    return await ui.respond(interaction, ui.line(
+                        "⏳", "Hosting is full right now.", hint="Ask again later, or in the help channel."))
+            except hostlib.SpaceportError:
+                pass   # staff will see it when they approve
+        draft = self._drafts.get((guild.id, interaction.user.id), {})
+        await interaction.response.send_modal(HostingModal(self, guild, draft))
+
+    async def submit_request(self, interaction: discord.Interaction, guild: discord.Guild, form: dict):
+        """The request form, checked: then saved and posted for staff. Refused forms keep what was typed."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        key = (guild.id, interaction.user.id)
+        self._drafts[key] = dict(form)
+        name = hostlib.clean_line(form.get("name"), 80)
+        slug = hostlib.normalize_slug(form.get("slug"))
+        size = hostlib.clean_line(form.get("size"), 40)
+        rsi, rsi_problem = hostlib.normalize_rsi(form.get("rsi"))
+        problem = None
+        if not name:
+            problem = "Give your org's name."
+        elif not form.get("agreed"):
+            problem = "You need to agree to the hosting terms."
+        else:
+            problem = hostlib.slug_problem(slug) or rsi_problem
+        domain = await self._domain(guild)
+        client = await self.spaceport()
+        if problem is None and client is not None:
+            try:
+                check = await client.check(slug)
+                if check.get("domain") and check["domain"] != domain:
+                    domain = check["domain"]
+                    async with self.config.guild(guild).hosting() as conf:
+                        conf["domain"] = domain
+                if check.get("full"):
+                    problem = "Hosting is full right now. Ask again later."
+                elif check.get("reason"):
+                    problem = f"{check['reason']} Pick another address." if "taken" in check["reason"] \
+                        else check["reason"]
+            except hostlib.SpaceportError as e:
+                log.warning("Spaceport check failed: %s", e.text)   # staff see it when they approve
+        if problem is None:
+            taken = [r for r in (await self.config.guild(guild).host_requests()).values()
+                     if r["slug"] == slug and r.get("state") in hostlib.OPEN_STATES]
+            if taken:
+                problem = f"Someone has already asked for {slug}.{domain}. Pick another address."
+        if problem:
+            view = ui.ExpiringCard(interaction.user.id, ui.card(
+                ui.line(ui.FAIL, problem), [HostButton("request", guild.id)],
+                title=f"{TOPIC} Hosting request", color=ui.DANGER, footer="What you typed is kept"), timeout=840)
+            return await interaction.followup.send(view=view, ephemeral=True)
+        self._drafts.pop(key, None)
+        conf = await self.config.guild(guild).hosting()
+        staff = guild.get_channel_or_thread(conf.get("staff") or 0)
+        if staff is None:
+            return await interaction.followup.send(ui.line(ui.WARN, "Hosting requests aren't set up yet."),
+                                                   ephemeral=True)
+        earlier = sum(1 for r in (await self.config.guild(guild).host_requests()).values()
+                      if r["user"] == interaction.user.id)
+        rid = os.urandom(4).hex()
+        req = {"id": rid, "user": interaction.user.id, "name": name, "slug": slug, "size": size, "rsi": rsi,
+               "at": hublib.now_ms(), "state": "pending", "earlier": earlier, "qa": [], "by": None}
+        try:
+            card = await ui.send_card(staff, await self.request_view(guild, req))
+        except discord.HTTPException as e:
+            log.warning("Couldn't post a hosting request in %s: %s", staff.id, e)
+            return await interaction.followup.send(ui.line(ui.FAIL, "I couldn't pass your request to staff.",
+                                                           hint="Ask in the help channel."), ephemeral=True)
+        req["card"] = {"channel": staff.id, "message": card.id}
+        role = guild.get_role(conf.get("role") or 0)
+        if role is not None:
+            try:
+                ping = await staff.send(f"🛰️ {role.mention} New hosting request: **{discord.utils.escape_markdown(name)}**"
+                                        f": {self._card_link(guild, req)}",
+                                        allowed_mentions=discord.AllowedMentions(everyone=False, users=False,
+                                                                                 roles=[role]))
+                req["ping"] = ping.id
+            except discord.HTTPException:
+                pass
+        await self._save_request(guild, req)
+        await interaction.followup.send(ui.line(ui.DONE, f"Request sent for **{discord.utils.escape_markdown(name)}** "
+                                                f"at **{slug}.{domain}**.",
+                                                hint="Staff will look at it. You'll hear back by DM, so keep DMs "
+                                                "from this server open."), ephemeral=True)
+
+    # ---------- staff ----------
+
+    def _start_provision(self, gid: int, rid: str):
+        task = self._provisioning.get((gid, rid))
+        if task is None or task.done():
+            self._provisioning[(gid, rid)] = asyncio.create_task(self._provision(gid, rid))
+
+    async def _provision(self, gid: int, rid: str):
+        """Have Spaceport create the hub (if it hasn't yet), wait for it, and send the requester the setup link."""
+        guild = self.bot.get_guild(gid)
+        req = await self._request(guild, rid) if guild else None
+        if req is None:
+            return
+        client = await self.spaceport()
+        try:
+            if client is None:
+                raise hostlib.SpaceportError(0, "Spaceport isn't connected: the bot owner sets the key with "
+                                                "`set api spaceport key,<key>`.")
+            try:
+                status = await client.status(req["slug"])
+            except hostlib.SpaceportError as e:
+                if e.status != 404:
+                    raise
+                status = None
+            if status is None:
+                user = guild.get_member(req["user"])
+                note = f"Discord: {user.display_name if user else req['user']}"
+                for _ in range(PROVISION_BUSY_TRIES):
+                    try:
+                        await client.create(req["slug"], req["name"], note)
+                        break
+                    except hostlib.SpaceportError as e:
+                        if e.status != 409:
+                            raise
+                        await asyncio.sleep(10)   # another action is running on Spaceport
+                else:
+                    raise hostlib.SpaceportError(409, "Spaceport stayed busy with something else. Try again.")
+            deadline = time.monotonic() + PROVISION_WAIT_SECONDS
+            while True:
+                status = await client.status(req["slug"])
+                if status.get("state") == "failed":
+                    raise hostlib.SpaceportError(500, status.get("error") or "The hub didn't start.")
+                if status.get("state") == "ready" and (status.get("link") or status.get("claimed")):
+                    break
+                if time.monotonic() > deadline:
+                    raise hostlib.SpaceportError(504, "The hub didn't come up within 5 minutes. Check it on the "
+                                                      "Spaceport page.")
+                await asyncio.sleep(PROVISION_POLL_SECONDS)
+            delivered = await self._deliver(guild, req, status)
+            req = await self._request(guild, rid) or req
+            req.update(state="approved", url=status.get("url"), delivered=delivered, error=None)
+            await self._drop_ping(guild, req)
+        except asyncio.CancelledError:
+            raise
+        except hostlib.SpaceportError as e:
+            req = await self._request(guild, rid) or req
+            req.update(state="failed", error=e.text)
+        except Exception:
+            log.exception("Provisioning %s failed", rid)
+            req = await self._request(guild, rid) or req
+            req.update(state="failed", error="Something went wrong on my side (it's in the bot's log).")
+        await self._save_request(guild, req)
+        await self._redraw_request(guild, req)
+
+    def _link_text(self, req: dict, status: dict) -> str:
+        name = discord.utils.escape_markdown(req["name"])
+        url = status.get("url") or ""
+        if status.get("claimed") or not status.get("link"):
+            return f"🛰️ Your Starglance hub **{name}** is ready: {url}\n" + ui.hint("Sign in there.")
+        return (f"🛰️ Your Starglance hub **{name}** is ready: {url}\n"
+                f"Open this link to make yourself its admin: {status['link']}\n"
+                + ui.hint("It works once, and only until the hub restarts. Don't share it. If it stops working, "
+                          "press Get a new link."))
+
+    async def _deliver(self, guild: discord.Guild, req: dict, status: dict) -> Optional[str]:
+        """The setup link to the requester: by DM, else a private thread off the front desk. Returns how, or None."""
+        view = discord.ui.View(timeout=None)
+        view.add_item(HostButton("link", guild.id, req["id"]))
+        text = self._link_text(req, status)
+        member = guild.get_member(req["user"])
+        if member is None:
+            return None
+        try:
+            await member.send(text, view=view)
+            return "dm"
+        except (discord.HTTPException, AttributeError):
+            pass
+        desk = guild.get_channel_or_thread((await self.config.guild(guild).hosting()).get("desk") or 0)
+        try:
+            thread = await desk.create_thread(name=f"Hosting: {ui.truncate(req['name'], 80)}",
+                                              type=discord.ChannelType.private_thread, invitable=False)
+            await thread.add_user(member)
+            await thread.send(f"{member.mention} {text}", view=view,
+                              allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member]))
+            return "thread"
+        except (discord.HTTPException, AttributeError) as e:
+            log.warning("Couldn't send a hosting setup link: %s", e)
+            return None
+
+    async def send_fresh_link(self, interaction: discord.Interaction, guild: discord.Guild, req: dict, *,
+                              staff: bool = False):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        client = await self.spaceport()
+        try:
+            if client is None:
+                raise hostlib.SpaceportError(0, "Spaceport isn't connected right now.")
+            status = await client.status(req["slug"])
+        except hostlib.SpaceportError as e:
+            return await interaction.followup.send(ui.line(ui.FAIL, e.text, hint="Try again in a few minutes."),
+                                                   ephemeral=True)
+        if status.get("claimed"):
+            text = ui.line(ui.DONE, f"It's set up already: sign in at {status.get('url')}")
+        elif status.get("link"):
+            text = (f"Setup link for **{discord.utils.escape_markdown(req['name'])}**: {status['link']}\n"
+                    + ui.hint("It works once. Send it to them privately." if staff else
+                              "It works once, and only until the hub restarts. Don't share it."))
+        else:
+            text = ui.line("⏳", "The hub is starting up.", hint="Try again in a minute.")
+        await interaction.followup.send(text, ephemeral=True)
+
+    async def deny_request(self, interaction: discord.Interaction, guild: discord.Guild, rid: str, reason: str):
+        req = await self._request(guild, rid)
+        if req is None or req.get("state") not in ("pending", "failed"):
+            return await ui.respond(interaction, "⚠️ It's been decided already.")
+        await interaction.response.defer(ephemeral=True)
+        req.update(state="denied", by=interaction.user.id, reason=hostlib.clean_line(reason, 300) or None)
+        await self._drop_ping(guild, req)
+        await self._save_request(guild, req)
+        await self._redraw_request(guild, req)
+        member = guild.get_member(req["user"])
+        text = (f"🛰️ Your hosting request for **{discord.utils.escape_markdown(req['name'])}** wasn't approved."
+                + (f"\n> {req['reason']}" if req.get("reason") else "")
+                + "\n" + ui.hint("Questions? Ask in the server's help channel."))
+        told = False
+        try:
+            if member is not None:
+                await member.send(text)
+                told = True
+        except (discord.HTTPException, AttributeError):
+            pass
+        await interaction.followup.send(ui.line(ui.DONE, "Denied." + ("" if told else " I couldn't DM them.")),
+                                        ephemeral=True)
+
+    async def ask_question(self, interaction: discord.Interaction, guild: discord.Guild, rid: str, question: str):
+        req = await self._request(guild, rid)
+        question = (question or "").strip()[:500]
+        if req is None or req.get("state") != "pending" or not question:
+            return await ui.respond(interaction, "⚠️ That request isn't waiting any more.")
+        member = guild.get_member(req["user"])
+        view = discord.ui.View(timeout=None)
+        view.add_item(HostButton("reply", guild.id, rid))
+        try:
+            await member.send(f"🛰️ Staff have a question about your hosting request for "
+                              f"**{discord.utils.escape_markdown(req['name'])}**:\n> {question}\n"
+                              + ui.hint("Press Reply to answer."), view=view)
+        except (discord.HTTPException, AttributeError):
+            return await ui.respond(interaction, ui.line(ui.FAIL, "I couldn't DM them.",
+                                                         hint="Their DMs are closed: reach them another way."))
+        req.setdefault("qa", []).append({"q": question, "by": interaction.user.id, "at": hublib.now_ms(), "a": None})
+        await self._save_request(guild, req)
+        await self._redraw_request(guild, req)
+        await ui.respond(interaction, ui.line(ui.DONE, "Asked. Their answer shows on the card."))
+
+    async def answer_question(self, interaction: discord.Interaction, guild: discord.Guild, rid: str, answer: str):
+        req = await self._request(guild, rid)
+        open_qa = [qa for qa in (req or {}).get("qa", []) if not qa.get("a")]
+        answer = (answer or "").strip()[:1000]
+        if req is None or not open_qa or not answer:
+            return await ui.respond(interaction, "⚠️ There's no question waiting for an answer.")
+        open_qa[-1]["a"] = answer
+        await self._save_request(guild, req)
+        await self._redraw_request(guild, req)
+        staff = guild.get_channel_or_thread((req.get("card") or {}).get("channel") or 0)
+        asker = guild.get_member(open_qa[-1]["by"])
+        if staff is not None:
+            who = discord.utils.escape_markdown(getattr(interaction.user, "display_name", "They"))
+            try:
+                await staff.send(f"💬 {asker.mention + ' ' if asker else ''}**{who}** answered about "
+                                 f"**{discord.utils.escape_markdown(req['name'])}**: {self._card_link(guild, req)}",
+                                 allowed_mentions=discord.AllowedMentions(everyone=False, roles=False,
+                                                                          users=[asker] if asker else False))
+            except discord.HTTPException:
+                pass
+        await ui.respond(interaction, ui.line(ui.DONE, "Sent to staff."))
+
+    async def hosting_view(self, guild: discord.Guild) -> ui.CardView:
+        conf = await self.config.guild(guild).hosting()
+        mention = lambda cid: getattr(guild.get_channel_or_thread(cid or 0), "mention", None)  # noqa: E731
+        role = guild.get_role(conf.get("role") or 0)
+        prefix = (await self.bot.get_valid_prefixes(guild))[0]
+        client = await self.spaceport()
+        if client is None:
+            spaceport = f"Not connected (bot owner: `{prefix}set api spaceport key,<key>`)"
+        else:
+            try:
+                check = await client.check("x")
+                spaceport = f"Connected · {check.get('orgs', '?')} " + (
+                    f"of {check['max']} orgs" if check.get("max") else "orgs") + (" · full" if check.get("full") else "")
+            except hostlib.SpaceportError as e:
+                spaceport = f"⚠️ {e.text}"
+        waiting = sum(1 for r in (await self.config.guild(guild).host_requests()).values()
+                      if r.get("state") in hostlib.OPEN_STATES)
+        rows = [("Front desk", mention(conf.get("desk")) or "Not set"),
+                ("Staff channel", mention(conf.get("staff")) or "Not set"),
+                ("Staff role", role.mention if role else "Admins and Manage Server only"),
+                ("Terms", "Your own" if conf.get("terms") else "The starter draft (edit it)"),
+                ("Spaceport", spaceport), ("Waiting", str(waiting))]
+        return ui.CardView(ui.card(ui.settings_text(rows), ui.SEPARATOR, title=f"{TOPIC} Hosting settings",
+                                   color=ui.BRAND,
+                                   footer=f"`{prefix}help starglance hosting` shows how to change these · Staff only"))
+
+    # ==========================================
     #                  COMMANDS
     # ==========================================
 
@@ -1601,6 +2103,89 @@ class Starglance(commands.Cog):
         async with ctx.typing():
             line = await self.refresh(force=force)
         await ctx.send(line)
+
+    # ---------- hosting settings ----------
+
+    @starglance.group(name="hosting", invoke_without_command=True)
+    @checks.admin_or_permissions(manage_guild=True)
+    async def starglance_hosting(self, ctx: commands.Context):
+        """Hosting requests: orgs ask for a Starglance hub, staff approve, and Spaceport creates it."""
+        await ui.send_card(ctx, await self.hosting_view(ctx.guild))
+
+    @starglance_hosting.command(name="setup")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def hosting_setup(self, ctx: commands.Context, desk: discord.TextChannel, staff: discord.TextChannel):
+        """
+        Post the front-desk card (Request a hub, Read the terms) in `desk`, and send requests to `staff` (a channel
+        only staff can see). Make the desk read-only for members so the card stays on top.
+        """
+        try:
+            message = await ui.send_card(desk, await self.desk_view(ctx.guild))
+        except discord.HTTPException:
+            return await ctx.send(ui.line(ui.FAIL, f"I can't post in {desk.mention}."))
+        async with self.config.guild(ctx.guild).hosting() as conf:
+            old = (conf.get("desk"), conf.get("desk_message"))
+            conf.update(desk=desk.id, desk_message=message.id, staff=staff.id)
+        if old[0] and old[1] and old[1] != message.id:
+            channel = ctx.guild.get_channel_or_thread(old[0])
+            try:
+                if channel is not None:
+                    await channel.get_partial_message(old[1]).delete()
+            except discord.HTTPException:
+                pass
+        hint = "The bot owner still needs to connect Spaceport: `set api spaceport key,<key>`." \
+            if await self.spaceport() is None else "Edit the starter terms with `starglance hosting terms`."
+        await ctx.send(ui.line(ui.DONE, f"The front desk is in {desk.mention}; requests go to {staff.mention}.",
+                               hint=hint))
+
+    @starglance_hosting.command(name="role")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def hosting_role(self, ctx: commands.Context, role: Optional[discord.Role] = None):
+        """Who handles hosting requests: pinged for each one, and can approve (admins always can)."""
+        async with self.config.guild(ctx.guild).hosting() as conf:
+            conf["role"] = role.id if role else None
+        await ctx.send(ui.line(ui.DONE, f"{role.mention} handles hosting requests now." if role
+                               else "Only admins and Manage Server handle hosting requests now."),
+                       allowed_mentions=ui.NO_PINGS)
+
+    @starglance_hosting.command(name="terms")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def hosting_terms(self, ctx: commands.Context, *, text: str = ""):
+        """
+        Show the hosting terms, set them (type them, or attach a .txt file), or `reset` them to the starter draft.
+        Requesters must agree to them.
+        """
+        if text.strip().lower() == "reset":
+            async with self.config.guild(ctx.guild).hosting() as conf:
+                conf["terms"] = None
+            return await ctx.send(ui.line(ui.DONE, "The terms are the starter draft again."))
+        attachment = next((a for a in ctx.message.attachments if a.filename.lower().endswith((".txt", ".md"))), None)
+        if attachment is not None:
+            text = (await attachment.read()).decode("utf-8", errors="replace")
+        text = text.strip()
+        if not text:
+            for page in ui.split_text(await self.terms_text(ctx.guild), 1900):
+                await ctx.send(page, allowed_mentions=ui.NO_PINGS)
+            return
+        if len(text) > TERMS_MAX:
+            return await ctx.send(ui.line(ui.FAIL, f"The terms can be {TERMS_MAX:,} characters at most."))
+        async with self.config.guild(ctx.guild).hosting() as conf:
+            conf["terms"] = text
+        await ctx.send(ui.line(ui.DONE, "Saved the hosting terms.", hint="Read the terms on the front desk shows them."))
+
+    @starglance_hosting.command(name="queue")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def hosting_queue(self, ctx: commands.Context):
+        """Hosting requests still waiting, with links to their cards."""
+        domain = await self._domain(ctx.guild)
+        reqs = sorted((r for r in (await self.config.guild(ctx.guild).host_requests()).values()
+                       if r.get("state") in hostlib.OPEN_STATES), key=lambda r: r.get("at") or 0)
+        rows = [ui.row(f"[**{discord.utils.escape_markdown(r['name'])}**]({self._card_link(ctx.guild, r)})",
+                       f"{r['slug']}.{domain} · <@{r['user']}> · asked <t:{(r.get('at') or 0) // 1000}:R>"
+                       + (" · failed" if r.get("state") == "failed" else ""))
+                for r in reqs]
+        await ui.Board(f"{TOPIC} Hosting requests", rows, color=ui.BRAND, empty="Nothing's waiting.",
+                       footer="Staff only").send(ctx)
 
     # ---------- hub settings ----------
 
@@ -1777,6 +2362,50 @@ class Starglance(commands.Cog):
                        footer="🟢 under way").send(ctx)
 
 
+class HostingModal(discord.ui.Modal):
+    """The hosting request form: five fields (Discord's limit), the last a tick to agree to the terms."""
+
+    def __init__(self, cog: "Starglance", guild: discord.Guild, draft: dict):
+        super().__init__(title="Request a Starglance hub")
+        self.cog, self.guild = cog, guild
+        self.name = discord.ui.TextInput(max_length=80, default=draft.get("name") or None,
+                                         placeholder="Your org's name, as the hub shows it")
+        self.add_item(discord.ui.Label(text="Org name", component=self.name))
+        self.slug = discord.ui.TextInput(max_length=40, default=draft.get("slug") or None, placeholder="myorg")
+        self.add_item(discord.ui.Label(text="Address", component=self.slug,
+                                       description="The hub's address: myorg becomes myorg.starglance.app"))
+        self.size = discord.ui.TextInput(max_length=40, default=draft.get("size") or None, placeholder="About 20")
+        self.add_item(discord.ui.Label(text="Org size", component=self.size,
+                                       description="Roughly how many members will use it"))
+        self.rsi = discord.ui.TextInput(max_length=120, required=False, default=draft.get("rsi") or None,
+                                        placeholder="https://robertsspaceindustries.com/orgs/YOURSID")
+        self.add_item(discord.ui.Label(text="RSI org page", component=self.rsi,
+                                       description="If your org has one (or just its SID)"))
+        self.terms = discord.ui.CheckboxGroup(required=True, min_values=1, max_values=1, options=[
+            discord.CheckboxGroupOption(label="I've read and agree to the hosting terms", value="agree")])
+        self.add_item(discord.ui.Label(text="Hosting terms", component=self.terms,
+                                       description="Read them with the Read the terms button"))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.cog.submit_request(interaction, self.guild, {
+            "name": self.name.value, "slug": self.slug.value, "size": self.size.value, "rsi": self.rsi.value,
+            "agreed": "agree" in self.terms.values})
+
+
+class TextFormModal(discord.ui.Modal):
+    """A one-field form (a question, an answer, a reason) that hands the text to a callback."""
+
+    def __init__(self, title: str, label: str, placeholder: str, max_length: int, on_text, *, required: bool = True):
+        super().__init__(title=ui.truncate(title, 45))
+        self.on_text = on_text
+        self.text = discord.ui.TextInput(style=discord.TextStyle.paragraph, max_length=max_length,
+                                         required=required, placeholder=ui.truncate(placeholder or "", 100) or None)
+        self.add_item(discord.ui.Label(text=ui.truncate(label, 45), component=self.text))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.on_text(interaction, self.text.value)
+
+
 def card_signature(view) -> str:
     """A card's text and link buttons, to tell whether a redraw would change anything."""
     parts = []
@@ -1827,3 +2456,4 @@ class ConnectView(ui.ExpiringCard):
 
     async def _open(self, interaction: discord.Interaction):
         await interaction.response.send_modal(HubModal(self.cog, self))
+

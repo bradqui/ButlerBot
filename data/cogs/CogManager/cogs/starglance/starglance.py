@@ -357,6 +357,19 @@ def unpack_tarball(raw: bytes, dest: Path) -> int:
     return kept
 
 
+async def read_all(content, limit: int) -> bytes:
+    """
+    A whole response body, up to `limit` bytes. (aiohttp's content.read(n) returns as soon as some data arrives, so
+    it gave back a cut-off download; read every chunk to the end instead.)
+    """
+    data = bytearray()
+    async for chunk in content.iter_chunked(1 << 16):
+        data += chunk
+        if len(data) > limit:
+            raise RuntimeError("The source download is too large.")
+    return bytes(data)
+
+
 def read_tree(root: Path) -> Dict[str, str]:
     """Every kept file under `root` as text, by its path with forward slashes."""
     files = {}
@@ -621,10 +634,7 @@ class Starglance(commands.Cog):
             async with session.get(url, headers={"User-Agent": "ButlerBot-Starglance"}) as resp:
                 if resp.status >= 400:
                     raise RuntimeError(f"GitHub answered {resp.status} for {url}")
-                data = await resp.content.read(MAX_TARBALL + 1)
-                if len(data) > MAX_TARBALL:
-                    raise RuntimeError("The source download is too large.")
-                return data
+                return await read_all(resp.content, MAX_TARBALL)
 
     async def refresh(self, force: bool = False) -> str:
         """

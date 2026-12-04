@@ -219,6 +219,21 @@ async def main():
     check("starglance/ (1 files)" in sg_mod.code_list(files, "agent") and "hub/ (1 files)" in sg_mod.code_list(files, ""),
           sg_mod.code_list(files, "agent"))
 
+    # Downloads are read to the end, chunk by chunk (content.read(n) stops after the first chunk), and capped.
+    class Content:
+        def __init__(self, chunks):
+            self.chunks = chunks
+
+        async def iter_chunked(self, size):
+            for c in self.chunks:
+                yield c
+    check(await sg_mod.read_all(Content([b"ab", b"cd", b"e"]), 10) == b"abcde", "every chunk is read")
+    try:
+        await sg_mod.read_all(Content([b"x" * 6, b"y" * 6]), 10)
+        check(False, "too large: refused")
+    except RuntimeError:
+        check(True, "too large: refused")
+
     # ================= downloading from GitHub (faked) =================
     guild = FakeGuild()
     guild.self_role = None

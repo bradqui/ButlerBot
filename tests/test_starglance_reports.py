@@ -143,11 +143,26 @@ async def main():
     check(ping.content.startswith("🛰️ <@&55> A bug report to review:") and ping.kw["allowed_mentions"].roles == [helpers],
           "the support role is pinged")
 
-    # at most three a day
+    # at most three a day (the server can change it); support staff aren't limited
     for n in range(2):
         await sg.draft_report(alex, thread, REPORT | {"title": f"Another {n}"})
     line = await sg.draft_report(alex, thread, REPORT | {"title": "One too many"})
     check(line.startswith("Not sent: they've sent the most reports allowed in a day."), line)
+    for n in range(4):
+        line = await sg.draft_report(brad, thread, REPORT | {"title": f"Staff report {n}"})
+    check(line.startswith("Sent to staff for review"), f"staff aren't limited: {line}")
+    await sg.issues_limit.callback(sg, ctx, 5)
+    check(review.sent[-1].content.startswith("✅ People can send 5 bug reports a day now."), review.sent[-1].content)
+    line = await sg.draft_report(alex, thread, REPORT | {"title": "Fourth, now allowed"})
+    check(line.startswith("Sent to staff for review"), f"a higher limit lets more through: {line}")
+    await sg.issues_limit.callback(sg, ctx, 101)
+    check(review.sent[-1].content.startswith("❌ Give a number from 0"), "the limit is checked")
+    await sg.issues_limit.callback(sg, ctx, 0)
+    said = review.sent[-1].content
+    line = await sg.draft_report(alex, thread, REPORT | {"title": "No limit now"})
+    check(line.startswith("Sent to staff for review") and said.startswith(
+        "✅ People can send as many bug reports as they like now."), f"0: no limit: {said} / {line}")
+    await sg.issues_limit.callback(sg, ctx, 3)
 
     # ================= staff: edit, file, reject =================
     i = FakeInteraction(bot, guild, kim, review, message=card)
@@ -207,7 +222,8 @@ async def main():
         return "Works"
     real_status, sg.token_status = sg.token_status, token_ok
     view = card_text(await sg.settings_view(guild))
-    check("**Bug reports go to** · <#700>" in view and "**GitHub token** · Works" in view, "on the settings card")
+    check("**Bug reports go to** · <#700>" in view and "**Bug reports per person** · 3 a day (staff: no limit)" in view
+          and "**GitHub token** · Works" in view, "on the settings card")
     sg.token_status = real_status
 
     # ================= a token GitHub refuses: reads go on without it =================

@@ -159,7 +159,7 @@ PROVISION_BUSY_TRIES = 30         # Spaceport runs one action at a time: wait fo
 TERMS_MAX = 6000
 
 # Bug reports
-DRAFTS_PER_DAY = 3                # per person
+DRAFTS_PER_DAY = 3                # per person, unless the server sets its own (`issues limit`); staff aren't limited
 DRAFTS_WAITING_MAX = 25           # per server, waiting for staff
 REPORT_TOOL = {
     "name": "starglance_report_bug",
@@ -698,7 +698,8 @@ class Starglance(commands.Cog):
         self.config.register_guild(ai=False, support_channels=[], human_role=None, threads={},
                                    hub={}, hub_error=None, hub_last_t=0, hub_links={}, hub_ops={},
                                    ops_channel=None, ops_role=None, alerts_channel=None,
-                                   hosting={}, host_requests={}, issues_channel=None, issue_drafts={})
+                                   hosting={}, host_requests={}, issues_channel=None, issue_drafts={},
+                                   issues_limit=DRAFTS_PER_DAY)
         self.root = cog_data_path(self) / "source"
         self.index: dict = {}                   # what's on disk: {"releases": [...], "main": {...}, "checked": iso}
         self.docs: Dict[str, Page] = {}
@@ -1676,7 +1677,8 @@ class Starglance(commands.Cog):
             return "Not sent: a report needs a title and what happened."
         drafts = await self.config.guild(guild).issue_drafts()
         day_ago = hublib.now_ms() - 86_400_000
-        if sum(1 for d in drafts.values() if d["user"] == asker.id and d["at"] > day_ago) >= DRAFTS_PER_DAY:
+        limit = await self.config.guild(guild).issues_limit()   # 0: no limit; support staff are never limited
+        if limit and not await self.is_support_staff(asker) and                 sum(1 for d in drafts.values() if d["user"] == asker.id and d["at"] > day_ago) >= limit:
             return "Not sent: they've sent the most reports allowed in a day. Point them to the bug form: " + ISSUE_FORM
         if sum(1 for d in drafts.values() if d.get("state") == "pending") >= DRAFTS_WAITING_MAX:
             return "Not sent: staff have too many reports waiting. Point them to the bug form: " + ISSUE_FORM
@@ -2311,6 +2313,8 @@ class Starglance(commands.Cog):
             ("Docs and code", source),
             ("Bug reports go to", getattr(guild.get_channel_or_thread(conf["issues_channel"] or 0), "mention", None)
              or "Off"),
+            ("Bug reports per person", f"{conf['issues_limit']} a day (staff: no limit)" if conf["issues_limit"]
+             else "No limit"),
             ("GitHub token", await self.token_status()),
         ]
         hub = conf["hub"] or {}
@@ -2398,7 +2402,7 @@ class Starglance(commands.Cog):
             ("Starglance knowledge was off, so I turned it on." if turned_on else "")
         return ui.line(ui.DONE, f"{channel.mention} is a help channel. {how}", hint=hint.strip() or None)
 
-    @starglance.command(name="issues")
+    @starglance.group(name="issues", invoke_without_command=True)
     @checks.admin_or_permissions(manage_guild=True)
     async def starglance_issues(self, ctx: commands.Context, channel: Optional[discord.TextChannel] = None):
         """
@@ -2421,6 +2425,20 @@ class Starglance(commands.Cog):
             hints.append("Filing needs a GitHub token with Issues: write (bot owner: `set api github token,<token>`).")
         await ctx.send(ui.line(ui.DONE, f"Bug reports the AI drafts go to {channel.mention} for review.",
                                hint=" ".join(hints) or None))
+
+    @starglance_issues.command(name="limit")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def issues_limit(self, ctx: commands.Context, per_day: int):
+        """
+        How many bug reports one person can send to staff in 24 hours (0 for no limit). Support staff (the support
+        role, mods and anyone with Manage Threads) are never limited.
+        """
+        if not 0 <= per_day <= 100:
+            return await ctx.send(ui.line(ui.FAIL, "Give a number from 0 (no limit) to 100."))
+        await self.config.guild(ctx.guild).issues_limit.set(per_day)
+        await ctx.send(ui.line(ui.DONE, f"People can send {ui.plural(per_day, 'bug report')} a day now." if per_day
+                               else "People can send as many bug reports as they like now.",
+                               hint="Support staff are never limited."))
 
     @starglance_support.command(name="role")
     @checks.admin_or_permissions(manage_guild=True)

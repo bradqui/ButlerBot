@@ -1,5 +1,5 @@
 """
-Starglance bug reports: the AI drafts a report (starglance_report_bug, only where a review channel is set), cleaned
+Starglance bug reports: the AI drafts a report (starglance_report_issue, only where a review channel is set), cleaned
 of anything private and shaped like Starglance's bug form; staff file it as a GitHub issue, edit it or reject it;
 the reporter hears back where they asked. GitHub is faked.
 """
@@ -110,23 +110,23 @@ async def main():
     guild.get_role = lambda rid: helpers if rid == 55 else None
     await sg.config.guild(guild).human_role.set(55)
 
-    check("starglance_report_bug" not in [t["name"] for t in sg.guide_tools(guild)]
+    check("starglance_report_issue" not in [t["name"] for t in sg.guide_tools(guild)]
           and "Bug reports:" not in "\n".join(await sg.guide_prompt_lines(guild)), "off until a review channel is set")
     ctx = await bot.get_context(FakeMessage(review, "!starglance issues", author=brad))
     await sg.starglance_issues.callback(sg, ctx, review)
-    check(review.sent[-1].content.startswith("✅ Bug reports the AI drafts go to <#700> for review.")
+    check(review.sent[-1].content.startswith("✅ Issue reports the AI writes up go to <#700> for review.")
           and "Issues: write" in review.sent[-1].content, "set, with the GitHub token hint")
-    check("starglance_report_bug" in [t["name"] for t in sg.guide_tools(guild)]
-          and "Bug reports: when the docs and code show" in "\n".join(await sg.guide_prompt_lines(guild)), "on")
+    check("starglance_report_issue" in [t["name"] for t in sg.guide_tools(guild)]
+          and "Issues: when anyone asks you to open" in "\n".join(await sg.guide_prompt_lines(guild)), "on")
 
     # ================= the AI drafts it (the channel reaches the cog) =================
     session = claude_mod.Session()
     session.messages.append({"role": "user", "content": "Alex: yes please, send it to the team"})
-    client.queue.append(response([Block("tool_use", name="starglance_report_bug", input=REPORT)], "tool_use"))
+    client.queue.append(response([Block("tool_use", name="starglance_report_issue", input=REPORT)], "tool_use"))
     client.queue.append(response([Block("text", "Sent. Staff will review it.")], "end_turn"))
     turn = await cc._call_claude(client, "claude-sonnet-5-5", session, alex, channel=thread)
     told = client.calls[-1]["messages"][-1]["content"][0]["content"]
-    check(turn.text == "Sent. Staff will review it." and told.startswith('Sent to staff for review as "Cockpit stays'),
+    check(turn.text == "Sent. Staff will review it." and told.startswith('Sent to staff for review as a bug report, "Cockpit stays'),
           told)
     drafts = await sg.config.guild(guild).issue_drafts()
     did, draft = next(iter(drafts.items()))
@@ -152,7 +152,7 @@ async def main():
         line = await sg.draft_report(brad, thread, REPORT | {"title": f"Staff report {n}"})
     check(line.startswith("Sent to staff for review"), f"staff aren't limited: {line}")
     await sg.issues_limit.callback(sg, ctx, 5)
-    check(review.sent[-1].content.startswith("✅ People can send 5 bug reports a day now."), review.sent[-1].content)
+    check(review.sent[-1].content.startswith("✅ People can send 5 issue reports a day now."), review.sent[-1].content)
     line = await sg.draft_report(alex, thread, REPORT | {"title": "Fourth, now allowed"})
     check(line.startswith("Sent to staff for review"), f"a higher limit lets more through: {line}")
     await sg.issues_limit.callback(sg, ctx, 101)
@@ -161,7 +161,7 @@ async def main():
     said = review.sent[-1].content
     line = await sg.draft_report(alex, thread, REPORT | {"title": "No limit now"})
     check(line.startswith("Sent to staff for review") and said.startswith(
-        "✅ People can send as many bug reports as they like now."), f"0: no limit: {said} / {line}")
+        "✅ People can send as many issue reports as they like now."), f"0: no limit: {said} / {line}")
     await sg.issues_limit.callback(sg, ctx, 3)
 
     # ================= staff: edit, file, reject =================
@@ -218,11 +218,50 @@ async def main():
           and thread.sent[-1].content == f"🛰️ <@{alex.id}> The team decided not to file your bug report as an issue."
                                          "\n> Already known: #42.", thread.sent[-1].content)
 
+    # ================= a feature request, asked for by staff in a private crew channel =================
+    crew = FakeChannel(guild, 702)
+    guild.text_channels.append(crew)
+    check("feature request" in sg_mod.REPORT_TOOL["description"]
+          and "never refuse because of its kind" in "\n".join(await sg.guide_prompt_lines(guild)),
+          "the AI is told to send what it's asked to, bugs and features alike")
+    feature = {"kind": "feature", "title": "Setting for what closing the window does",
+               "what": "Choose: taskbar only (closing quits), tray only, or both (today's behaviour).",
+               "steps": "Some people expect the close button to quit."}
+    session = claude_mod.Session()
+    session.messages.append({"role": "user", "content": "Brad: open this as an issue on GitHub"})
+    client.queue.append(response([Block("tool_use", name="starglance_report_issue", input=feature)], "tool_use"))
+    client.queue.append(response([Block("text", "Sent to the team for review.")], "end_turn"))
+    await cc._call_claude(client, "claude-sonnet-5-5", session, brad, channel=crew)
+    told = client.calls[-1]["messages"][-1]["content"][0]["content"]
+    check(told.startswith('Sent to staff for review as a feature request, "Setting for what closing'), told)
+    fdid, fdraft = next((d, v) for d, v in (await sg.config.guild(guild).issue_drafts()).items()
+                        if v["report"]["kind"] == "feature")
+    fcard = review.messages[fdraft["card"]["message"]]
+    text = card_text(fcard)
+    check("### 🛰️ Feature request: Setting for what closing the window does" in text
+          and "**Anywhere in Starglance**" in text and "**What they want**\nChoose: taskbar only" in text
+          and "**Why it would help**" in text and "Version ?" not in text
+          and f"[The conversation](<https://discord.com/channels/{guild.id}/702>)" in text, text)
+    check(review.messages[fdraft["ping"]].content.startswith("🛰️ <@&55> A feature request to review:"), "the ping says so")
+    i = FakeInteraction(bot, guild, brad, review, message=fcard)
+    await sg.on_bug_button(i, "edit", fdid)
+    check(i.response.calls[-1][1].title == "Edit the feature request"
+          and not i.response.calls[-1][1].fields["version"].required, "its edit form fits a feature request")
+    await sg.on_bug_button(FakeInteraction(bot, guild, brad, review, message=fcard), "file", fdid)
+    url, payload = posted[-1]
+    check(payload["labels"] == ["enhancement"] and payload["body"].startswith("### What's wanted\n\nChoose: taskbar")
+          and "### Why it would help\n\nSome people expect" in payload["body"] and "What happened" not in payload["body"]
+          and "Requested in the Starglance Discord" in payload["body"], payload)
+    check(crew.sent[-1].content == f"🛰️ <@{brad.id}> The team filed your feature request: "
+                                   "https://github.com/bradqui/starglance/issues/151", crew.sent[-1].content)
+    check(bugs.clean_report({"kind": "feature", "what": "x"})["part"] == ""
+          and bugs.clean_report({"what": "x"})["part"] == "Something else", "only bugs need a 'Where'")
+
     async def token_ok():
         return "Works"
     real_status, sg.token_status = sg.token_status, token_ok
     view = card_text(await sg.settings_view(guild))
-    check("**Bug reports go to** · <#700>" in view and "**Bug reports per person** · 3 a day (staff: no limit)" in view
+    check("**Issue reports go to** · <#700>" in view and "**Issue reports per person** · 3 a day (staff: no limit)" in view
           and "**GitHub token** · Works" in view, "on the settings card")
     sg.token_status = real_status
 
@@ -270,7 +309,7 @@ async def main():
           f"a refused token: the read is tried again without it: {seen}")
     check(status.startswith("⚠️ GitHub refused it (401)"), status)
     await sg.starglance_issues.callback(sg, ctx, None)
-    check("starglance_report_bug" not in [t["name"] for t in sg.guide_tools(guild)], "switched off again")
+    check("starglance_report_issue" not in [t["name"] for t in sg.guide_tools(guild)], "switched off again")
 
     passed = sum(ok for ok, _ in results)
     print(f"{passed}/{len(results)} checks passed")

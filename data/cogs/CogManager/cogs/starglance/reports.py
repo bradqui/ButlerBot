@@ -1,7 +1,9 @@
 """
-Starglance bug reports: what the AI drafts from a help conversation (the starglance_report_bug tool), cleaned of
-anything that mustn't be public, shown to staff as a card, and filed as a GitHub issue in the shape of Starglance's
-own bug form (.github/ISSUE_TEMPLATE/bug_report.yml) once staff approve it. The cog (starglance.py) does the rest.
+Starglance issue reports: bug reports and feature requests the AI drafts from a conversation (the
+starglance_report_issue tool), cleaned of anything that mustn't be public, shown to staff as a card, and filed as a
+GitHub issue once staff approve it: bugs in the shape of Starglance's own bug form
+(.github/ISSUE_TEMPLATE/bug_report.yml, label `bug`), feature requests as a short request (label `enhancement`).
+The cog (starglance.py) does the rest.
 """
 
 import re
@@ -16,6 +18,7 @@ PARTS = [
     "Updating",
     "Something else",
 ]
+KINDS = {"bug": ("Bug report", "bug"), "feature": ("Feature request", "enhancement")}   # name, GitHub label
 LIMITS = {"title": 100, "what": 2000, "steps": 1500, "version": 30, "game": 40, "logs": 3000, "evidence": 2000}
 
 # Issues are public: no keys, invite links, hub addresses, IPs, Discord mentions or Windows user names.
@@ -46,10 +49,21 @@ def clean_report(args: dict) -> Dict[str, str]:
             value = " ".join(value.split())
         value = redact(value)
         out[key] = value if len(value) <= limit else value[:limit - 1] + "…"
+    out["kind"] = "feature" if str(args.get("kind") or "").strip().lower() == "feature" else "bug"
     part = str(args.get("part") or "").strip()
-    out["part"] = part if part in PARTS else next((p for p in PARTS if part and part.lower() in p.lower()),
-                                                  "Something else")
+    found = part if part in PARTS else next((p for p in PARTS if part and part.lower() in p.lower()), "")
+    out["part"] = found or ("Something else" if out["kind"] == "bug" else "")   # the bug form requires one
     return out
+
+
+def kind_name(report: dict) -> str:
+    """'Bug report' or 'Feature request'."""
+    return KINDS.get(report.get("kind") or "bug", KINDS["bug"])[0]
+
+
+def kind_label(report: dict) -> str:
+    """The GitHub label it's filed with."""
+    return KINDS.get(report.get("kind") or "bug", KINDS["bug"])[1]
 
 
 def issue_body(report: dict) -> str:
@@ -59,6 +73,18 @@ def issue_body(report: dict) -> str:
             return f"### {label}\n\n_No response_"
         return f"### {label}\n\n```\n{value}\n```" if code else f"### {label}\n\n{value}"
 
+    if report.get("kind") == "feature":
+        parts = [section("What's wanted", report.get("what", "")),
+                 section("Why it would help", report.get("steps", ""))]
+        if report.get("part"):
+            parts.append(section("Where", report["part"]))
+        if report.get("version"):
+            parts.append(section("Starglance version", report["version"]))
+        if report.get("evidence"):
+            parts.append(section("What the support assistant found", report["evidence"]))
+        parts.append("---\n<sub>Requested in the Starglance Discord. Written up by ButlerBot's AI from the "
+                     "conversation and reviewed by staff before filing.</sub>")
+        return "\n\n".join(parts)
     parts = [
         section("What happened", report.get("what", "")),
         section("How to see it", report.get("steps", "")),
@@ -83,10 +109,14 @@ def _short(text: str, limit: int) -> str:
 def draft_blocks(draft: dict, source_link: Optional[str]) -> List[str]:
     """The staff card's body: where and which version, what happened, how, the log, the AI's notes, who, matches."""
     r = draft["report"]
-    blocks = [f"**{r['part']}**\n-# Version {r.get('version') or '?'}" + (f" · {r['game']}" if r.get("game") else "")]
-    blocks.append(f"**What happened**\n{_short(r['what'], 700)}")
+    feature = r.get("kind") == "feature"
+    where = r.get("part") or "Anywhere in Starglance"
+    facts = [f"Version {r['version']}" if r.get("version") else ("" if feature else "Version ?"), r.get("game") or ""]
+    facts = " · ".join(f for f in facts if f)
+    blocks = [f"**{where}**" + (f"\n-# {facts}" if facts else "")]
+    blocks.append(f"**{'What they want' if feature else 'What happened'}**\n{_short(r['what'], 700)}")
     if r.get("steps"):
-        blocks.append(f"**How to see it**\n{_short(r['steps'], 500)}")
+        blocks.append(f"**{'Why it would help' if feature else 'How to see it'}**\n{_short(r['steps'], 500)}")
     if r.get("logs"):
         blocks.append(f"**Log**\n```\n{_short(r['logs'], 700)}\n```")
     if r.get("evidence"):

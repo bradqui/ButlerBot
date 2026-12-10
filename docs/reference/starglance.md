@@ -185,8 +185,8 @@ The role pinged 30 minutes before an op starts (leave it out to ping nobody then
 
 **Who:** admins, or anyone with the manage guild permission
 
-Where the AI's bug reports go for staff to review (leave the channel out to stop them). Staff file them as
-GitHub issues from there; the support role is pinged for each.
+Where the AI's issue reports (bugs and feature requests) go for staff to review (leave the channel out to
+stop them). Staff file them as GitHub issues from there; the support role is pinged for each.
 
 <a id="starglance-issues-limit"></a>
 ### !starglance issues limit
@@ -195,7 +195,7 @@ GitHub issues from there; the support role is pinged for each.
 
 **Who:** admins, or anyone with the manage guild permission
 
-How many bug reports one person can send to staff in 24 hours (0 for no limit). Support staff (the support
+How many issue reports one person can send to staff in 24 hours (0 for no limit). Support staff (the support
 role, mods and anyone with Manage Threads) are never limited.
 
 <a id="starglance-support"></a>

@@ -32,11 +32,12 @@ Deny. Approve has Spaceport create the hub at once (its provisioning API, on its
 DMs the requester the single-use setup link (a private thread if their DMs are closed), with a Get a new link
 button for when the hub restarted before they used it.
 
-Bug reports (2026-12-04). With a review channel set (`[p]starglance issues #channel`), the AI chat gets
-starglance_report_bug: when a conversation shows a likely bug that no issue covers, and the person agrees, it drafts a
-report in the shape of Starglance's bug form (reports.py cleans out keys, invite links, hub addresses and the like).
-Staff see it as a card with File it, Edit and Reject; File it opens the GitHub issue (Red's shared token `github`,
-which needs Issues: write) and the reporter hears back in their conversation.
+Issue reports (2026-12-04; feature requests 2026-12-09). With a review channel set (`[p]starglance issues
+#channel`), the AI chat gets starglance_report_issue. When someone asks it to open an issue (a bug or a feature
+request), in any channel, it writes one up and sends it; for a likely bug it found itself, it offers first. Bugs take
+the shape of Starglance's bug form; reports.py cleans out keys, invite links, hub addresses and the like. Staff see
+each as a card with File it, Edit and Reject; File it opens the GitHub issue (label bug or enhancement; Red's shared
+token `github`, which needs Issues: write) and the reporter hears back in their conversation.
 """
 
 import asyncio
@@ -158,33 +159,38 @@ PROVISION_POLL_SECONDS = 5
 PROVISION_BUSY_TRIES = 30         # Spaceport runs one action at a time: wait for it this many times (10 s apart)
 TERMS_MAX = 6000
 
-# Bug reports
+# Issue reports (bugs and feature requests)
 DRAFTS_PER_DAY = 3                # per person, unless the server sets its own (`issues limit`); staff aren't limited
 DRAFTS_WAITING_MAX = 25           # per server, waiting for staff
 REPORT_TOOL = {
-    "name": "starglance_report_bug",
+    "name": "starglance_report_issue",
     "description": (
-        "Send a bug report about Starglance to the team. Staff review it and decide whether to file it as a public "
-        "GitHub issue. Only after starglance_issues found no matching issue, and only once the person has agreed "
-        "to send it. Write it as the person would: plain facts, no names, keys, invite links or hub addresses."
+        "Send a bug report or a feature request about Starglance to the team. Staff review every one and decide "
+        "whether to file it as a public GitHub issue, so send it whenever someone asks you to open, file, capture "
+        "or pass on an issue. Write it as the person would: plain facts, no names, keys, invite links or hub "
+        "addresses."
     ),
     "input_schema": {
         "type": "object",
         "properties": {
+            "kind": {"type": "string", "enum": ["bug", "feature"],
+                     "description": "bug: something doesn't work. feature: something new or different they want."},
             "title": {"type": "string", "description": "Short and specific, like 'Cockpit stays on Waiting for Star "
-                                                         "Citizen after the 4.2 patch'."},
-            "what": {"type": "string", "description": "What happened, and what they expected instead."},
-            "steps": {"type": "string", "description": "What they were doing in game or on the page when it "
-                                                       "happened."},
-            "version": {"type": "string", "description": "Their Starglance version, like 1.4.0."},
+                                                         "Citizen after the 4.2 patch' or 'Setting for what closing "
+                                                         "the window does'."},
+            "what": {"type": "string", "description": "Bug: what happened, and what they expected instead. Feature: "
+                                                      "what they want, keeping their own wording and options."},
+            "steps": {"type": "string", "description": "Bug: what they were doing when it happened. Feature: why it "
+                                                       "would help, or how they'd use it."},
+            "version": {"type": "string", "description": "Their Starglance version, like 1.4.0 (bugs: needed)."},
             "part": {"type": "string", "enum": bugslib.PARTS},
             "game": {"type": "string", "description": "Star Citizen channel and patch, like LIVE 4.2."},
-            "logs": {"type": "string", "description": "The log lines around the problem, if they shared any (at "
+            "logs": {"type": "string", "description": "Bugs: the log lines around the problem, if they shared any (at "
                                                       "most 40 lines)."},
             "evidence": {"type": "string", "description": "For the team: what the docs say and what the code does, "
-                                                          "with file and line."},
+                                                          "with file and line (how it works today, for a feature)."},
         },
-        "required": ["title", "what", "version", "part", "evidence"],
+        "required": ["kind", "title", "what"],
         "additionalProperties": False,
     },
 }
@@ -641,7 +647,7 @@ class HostButton(discord.ui.DynamicItem[discord.ui.Button],
 
 class BugButton(discord.ui.DynamicItem[discord.ui.Button],
                 template=r"sg:bug:(?P<action>file|edit|reject):(?P<gid>[0-9]+):(?P<did>[0-9a-f]{8})"):
-    """File it, Edit and Reject on a bug report's staff card."""
+    """File it, Edit and Reject on an issue report's staff card."""
     LOOKS = {"file": ("File it", discord.ButtonStyle.primary), "edit": ("Edit", discord.ButtonStyle.secondary),
              "reject": ("Reject", discord.ButtonStyle.secondary)}
 
@@ -720,7 +726,7 @@ class Starglance(commands.Cog):
         # hosting
         self._drafts: Dict[Tuple[int, int], dict] = {}       # (guild, user): what they typed, if it was refused
         self._provisioning: Dict[Tuple[int, str], asyncio.Task] = {}
-        self._issue_channels: Dict[int, int] = {}            # guild: where bug reports go for review
+        self._issue_channels: Dict[int, int] = {}            # guild: where issue reports go for review
 
     async def cog_load(self):
         self.bot.add_dynamic_items(HelpButton, HostButton, BugButton)
@@ -835,7 +841,7 @@ class Starglance(commands.Cog):
         except Exception:
             token = None
         if not token:
-            return "Not set (only filing bug reports needs one)"
+            return "Not set (only filing issues needs one)"
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                 async with session.get(f"{API}/repos/{REPO}", headers=await self._github_headers()) as resp:
@@ -987,12 +993,18 @@ class Starglance(commands.Cog):
             "tell them to delete it.",
             "- Settings, menu names, commands and file paths must match the docs or code exactly.",
             *([
-                "- Bug reports: when the docs and code show it's very likely a bug, and starglance_issues finds no "
-                "issue for it (or can't be reached: then say so, staff check for duplicates), offer to send it to "
-                "the team. Only if they say yes, call starglance_report_bug with "
-                "their version, what happened, how to see it, any log lines they shared, and what you found (file "
-                "and line). Then tell them staff will review it and they'll hear back in this conversation. If an "
-                "issue already covers it, link that instead. Never claim a report was filed: staff decide.",
+                "- Issues: when anyone asks you to open, file, capture, log or pass on an issue (a bug report or a "
+                "feature request, theirs or one someone else wrote above), send it with starglance_report_issue in "
+                "the same turn, in whatever channel you're in. Staff review every report before anything goes on "
+                "GitHub, so never refuse because of its kind or your own view of it, and don't send them to GitHub "
+                "themselves instead. Write it up from the conversation, keeping a feature request's own wording and "
+                "options. Search starglance_issues first and mention a matching issue, but send it anyway if they "
+                "asked.",
+                "- When the docs and code show something is very likely a bug nobody has reported, offer to send "
+                "it, and send it only if they say yes. For a bug include their version, what happened, how to see "
+                "it, any log lines they shared, and what you found (file and line).",
+                "- After sending, tell them staff will review it and they'll hear back in this conversation. Never "
+                "claim it was filed: staff decide.",
             ] if guild.id in self._issue_channels else []),
             *hub_lines,
         ]
@@ -1019,7 +1031,7 @@ class Starglance(commands.Cog):
             return await self.code_lookup(args)
         if name == "starglance_issues":
             return await self.issues_lookup(args)
-        if name == "starglance_report_bug":
+        if name == "starglance_report_issue":
             return await self.draft_report(asker, channel, args)
         return f"Unknown lookup: {name}"
 
@@ -1082,7 +1094,7 @@ class Starglance(commands.Cog):
         except Exception as e:
             log.warning("Starglance issue lookup failed: %s", e)
             return ("GitHub didn't answer, so existing issues couldn't be checked just now. Say so. If they want "
-                    "a bug report sent, you can still send it: staff check for duplicates.")
+                    "an issue sent, you can still send it: staff check for duplicates.")
         self._issue_cache[key] = (time.monotonic(), result)
         return result
 
@@ -1667,14 +1679,15 @@ class Starglance(commands.Cog):
                  "url": i.get("html_url") or ""} for i in (data or {}).get("items") or []][:3]
 
     async def draft_report(self, asker: discord.Member, channel, args: dict) -> str:
-        """The AI's bug report: cleaned, checked against limits, and posted for staff. Returns what to tell it."""
+        """The AI's report (a bug or a feature request): cleaned, checked against limits, and posted for staff.
+        Returns what to tell it."""
         guild = asker.guild
         review = guild.get_channel_or_thread(self._issue_channels.get(guild.id) or 0)
         if review is None:
-            return "Bug reports aren't set up in this server. Tell them to use the bug form: " + ISSUE_FORM
+            return "Issue reports aren't set up in this server. Point them to " + f"{GITHUB}/issues/new"
         report = bugslib.clean_report(args)
         if not report["title"] or not report["what"]:
-            return "Not sent: a report needs a title and what happened."
+            return "Not sent: a report needs a title and what it's about."
         drafts = await self.config.guild(guild).issue_drafts()
         day_ago = hublib.now_ms() - 86_400_000
         limit = await self.config.guild(guild).issues_limit()   # 0: no limit; support staff are never limited
@@ -1691,13 +1704,13 @@ class Starglance(commands.Cog):
         try:
             card = await ui.send_card(review, await self.issue_view(guild, draft))
         except discord.HTTPException as e:
-            log.warning("Couldn't post a bug report in %s: %s", review.id, e)
+            log.warning("Couldn't post an issue report in %s: %s", review.id, e)
             return "Not sent: I couldn't reach the review channel. Point them to the bug form: " + ISSUE_FORM
         draft["card"] = {"channel": review.id, "message": card.id}
         role = guild.get_role(await self.config.guild(guild).human_role() or 0)
         if role is not None:
             try:
-                ping = await review.send(f"🛰️ {role.mention} A bug report to review: "
+                ping = await review.send(f"🛰️ {role.mention} A {bugslib.kind_name(report).lower()} to review: "
                                          f"**{discord.utils.escape_markdown(report['title'])}**: "
                                          f"https://discord.com/channels/{guild.id}/{review.id}/{card.id}",
                                          allowed_mentions=discord.AllowedMentions(everyone=False, users=False,
@@ -1707,8 +1720,8 @@ class Starglance(commands.Cog):
                 pass
         async with self.config.guild(guild).issue_drafts() as saved:
             saved[did] = draft
-        return (f"Sent to staff for review as \"{report['title']}\". Tell them the team will look at it, and "
-                "they'll hear back here if it's filed.")
+        return (f"Sent to staff for review as a {bugslib.kind_name(report).lower()}, \"{report['title']}\". Tell "
+                "them the team will look at it, and they'll hear back here if it's filed.")
 
     def _source_link(self, guild: discord.Guild, draft: dict) -> Optional[str]:
         source = draft.get("source") or {}
@@ -1722,7 +1735,8 @@ class Starglance(commands.Cog):
         footer = "Staff only · File it makes a public GitHub issue" if state == "pending" else "Staff only"
         return ui.CardView(ui.card(*bugslib.draft_blocks(draft, self._source_link(guild, draft)),
                                    ui.SEPARATOR if buttons else None, buttons or None,
-                                   title=f"{TOPIC} Bug report: {ui.truncate(draft['report']['title'], 80)}",
+                                   title=f"{TOPIC} {bugslib.kind_name(draft['report'])}: "
+                                         f"{ui.truncate(draft['report']['title'], 80)}",
                                    color=color, footer=footer))
 
     async def _save_draft(self, guild: discord.Guild, draft: dict):
@@ -1771,7 +1785,8 @@ class Starglance(commands.Cog):
         report = draft["report"]
         try:
             issue = await self._github_post(f"{API}/repos/{REPO}/issues", {
-                "title": report["title"], "body": bugslib.issue_body(report), "labels": ["bug"]})
+                "title": report["title"], "body": bugslib.issue_body(report),
+                "labels": [bugslib.kind_label(report)]})
         except Exception as e:
             log.warning("Filing a Starglance issue failed: %s", e)
             text = str(e) if str(e).startswith("GitHub") else "I couldn't reach GitHub."
@@ -1780,7 +1795,8 @@ class Starglance(commands.Cog):
         draft.update(state="filed", by=interaction.user.id, number=issue.get("number"),
                      issue_url=issue.get("html_url") or f"{GITHUB}/issues")
         await self._finish_draft(guild, draft)
-        await self._tell_reporter(guild, draft, f"The team filed your bug report: {draft['issue_url']}")
+        await self._tell_reporter(guild, draft, f"The team filed your {bugslib.kind_name(report).lower()}: "
+                                                f"{draft['issue_url']}")
 
     async def reject_report(self, interaction: discord.Interaction, guild: discord.Guild, did: str, reason: str):
         draft = (await self.config.guild(guild).issue_drafts()).get(did)
@@ -1789,7 +1805,8 @@ class Starglance(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         draft.update(state="rejected", by=interaction.user.id, reason=hostlib.clean_line(reason, 300) or None)
         await self._finish_draft(guild, draft)
-        await self._tell_reporter(guild, draft, "The team decided not to file your bug report as an issue."
+        await self._tell_reporter(guild, draft, f"The team decided not to file your "
+                                  f"{bugslib.kind_name(draft['report']).lower()} as an issue."
                                   + (f"\n> {draft['reason']}" if draft.get("reason") else ""))
         await interaction.followup.send(ui.line(ui.DONE, "Not filed. They've been told."), ephemeral=True)
 
@@ -1810,7 +1827,7 @@ class Starglance(commands.Cog):
                 await channel.get_partial_message(card["message"]).edit(view=await self.issue_view(guild, draft),
                                                                        allowed_mentions=ui.NO_PINGS)
             except discord.HTTPException as e:
-                log.debug("Couldn't redraw bug report %s: %s", draft["id"], e)
+                log.debug("Couldn't redraw issue report %s: %s", draft["id"], e)
             if draft.get("ping"):
                 try:
                     await channel.get_partial_message(draft["ping"]).delete()
@@ -2311,9 +2328,9 @@ class Starglance(commands.Cog):
             ("Help channels", ", ".join(c.mention for c in channels if c is not None) or "None"),
             ("Ask a human pings", role.mention if role else "Nobody (staff just see the message)"),
             ("Docs and code", source),
-            ("Bug reports go to", getattr(guild.get_channel_or_thread(conf["issues_channel"] or 0), "mention", None)
+            ("Issue reports go to", getattr(guild.get_channel_or_thread(conf["issues_channel"] or 0), "mention", None)
              or "Off"),
-            ("Bug reports per person", f"{conf['issues_limit']} a day (staff: no limit)" if conf["issues_limit"]
+            ("Issue reports per person", f"{conf['issues_limit']} a day (staff: no limit)" if conf["issues_limit"]
              else "No limit"),
             ("GitHub token", await self.token_status()),
         ]
@@ -2406,13 +2423,13 @@ class Starglance(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def starglance_issues(self, ctx: commands.Context, channel: Optional[discord.TextChannel] = None):
         """
-        Where the AI's bug reports go for staff to review (leave the channel out to stop them). Staff file them as
-        GitHub issues from there; the support role is pinged for each.
+        Where the AI's issue reports (bugs and feature requests) go for staff to review (leave the channel out to
+        stop them). Staff file them as GitHub issues from there; the support role is pinged for each.
         """
         await self.config.guild(ctx.guild).issues_channel.set(channel.id if channel else None)
         if channel is None:
             self._issue_channels.pop(ctx.guild.id, None)
-            return await ctx.send(ui.line(ui.DONE, "The AI doesn't draft bug reports here any more."))
+            return await ctx.send(ui.line(ui.DONE, "The AI doesn't send issue reports here any more."))
         self._issue_channels[ctx.guild.id] = channel.id
         hints = []
         if not self.ai_on(ctx.guild):
@@ -2423,21 +2440,21 @@ class Starglance(commands.Cog):
             has_token = False
         if not has_token:
             hints.append("Filing needs a GitHub token with Issues: write (bot owner: `set api github token,<token>`).")
-        await ctx.send(ui.line(ui.DONE, f"Bug reports the AI drafts go to {channel.mention} for review.",
+        await ctx.send(ui.line(ui.DONE, f"Issue reports the AI writes up go to {channel.mention} for review.",
                                hint=" ".join(hints) or None))
 
     @starglance_issues.command(name="limit")
     @checks.admin_or_permissions(manage_guild=True)
     async def issues_limit(self, ctx: commands.Context, per_day: int):
         """
-        How many bug reports one person can send to staff in 24 hours (0 for no limit). Support staff (the support
+        How many issue reports one person can send to staff in 24 hours (0 for no limit). Support staff (the support
         role, mods and anyone with Manage Threads) are never limited.
         """
         if not 0 <= per_day <= 100:
             return await ctx.send(ui.line(ui.FAIL, "Give a number from 0 (no limit) to 100."))
         await self.config.guild(ctx.guild).issues_limit.set(per_day)
-        await ctx.send(ui.line(ui.DONE, f"People can send {ui.plural(per_day, 'bug report')} a day now." if per_day
-                               else "People can send as many bug reports as they like now.",
+        await ctx.send(ui.line(ui.DONE, f"People can send {ui.plural(per_day, 'issue report')} a day now." if per_day
+                               else "People can send as many issue reports as they like now.",
                                hint="Support staff are never limited."))
 
     @starglance_support.command(name="role")
@@ -2746,19 +2763,23 @@ class HostingModal(discord.ui.Modal):
 
 
 class ReportEditModal(discord.ui.Modal):
-    """Edit a bug report before it's filed: title, what happened, how to see it, version, channel and patch."""
+    """Edit a report before it's filed: title, what happened (or what's wanted), steps (or why), version, game."""
 
     def __init__(self, cog: "Starglance", guild: discord.Guild, draft: dict):
-        super().__init__(title="Edit the bug report")
-        self.cog, self.guild, self.did = cog, guild, draft["id"]
         r = draft["report"]
+        feature = r.get("kind") == "feature"
+        super().__init__(title="Edit the feature request" if feature else "Edit the bug report")
+        self.cog, self.guild, self.did = cog, guild, draft["id"]
         self.fields = {}
         for key, label, style, limit in (("title", "Title", discord.TextStyle.short, 100),
-                                         ("what", "What happened", discord.TextStyle.paragraph, 2000),
-                                         ("steps", "How to see it", discord.TextStyle.paragraph, 1500),
+                                         ("what", "What they want" if feature else "What happened",
+                                          discord.TextStyle.paragraph, 2000),
+                                         ("steps", "Why it would help" if feature else "How to see it",
+                                          discord.TextStyle.paragraph, 1500),
                                          ("version", "Starglance version", discord.TextStyle.short, 30),
                                          ("game", "Star Citizen channel and patch", discord.TextStyle.short, 40)):
-            field = discord.ui.TextInput(style=style, max_length=limit, required=key in ("title", "what", "version"),
+            needed = ("title", "what") if feature else ("title", "what", "version")
+            field = discord.ui.TextInput(style=style, max_length=limit, required=key in needed,
                                          default=(r.get(key) or "")[:limit] or None)
             self.fields[key] = field
             self.add_item(discord.ui.Label(text=label, component=field))

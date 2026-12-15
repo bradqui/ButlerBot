@@ -7,7 +7,7 @@ catching up after a reconnect, `fleet` / `ops` / `fleet link` / `fleet invite`, 
 import asyncio
 import copy
 
-from harness import FakeGuild, FakeMessage, TestBot, card_buttons, card_color, card_text, enable_dms, load
+from harness import FakeGuild, FakeInteraction, FakeMessage, TestBot, card_buttons, card_color, card_text, enable_dms, load
 
 import discord   # (the harness puts the test libraries on the path)
 
@@ -264,6 +264,129 @@ async def main():
     check(len(alerts.sent) == 2, "old alerts aren't posted")
     await sg._hub_event(guild, event("warning_on", member="m_ace", light="hit"))
     check(len(alerts.sent) == 2, "other member events are left alone")
+
+    # ================= notices: what's announced, and when =================
+    check([hub.parse_clock(t) for t in ("11pm", "8:30 AM", "23:00", "12am", "12 pm", "25", "13pm", "x", "9:75")]
+          == [1380, 510, 1380, 0, 720, None, None, None, None], "times of day")
+    check([hub.in_quiet([1380, 480], m) for m in (1379, 1380, 0, 479, 480)] == [False, True, True, True, False]
+          and hub.in_quiet([60, 120], 90) and not hub.in_quiet(None, 90), "quiet hours, past midnight too")
+    check(await sg.notices(guild) == hub.NOTICES and "**Notices** · All" in card_text(await sg.settings_view(guild)),
+          "everything is on until someone changes it")
+
+    async def downed(mid="m_ace", kind="incapacitated"):
+        """Whether an alert gets posted now."""
+        sg._alerted.clear()
+        before = len(alerts.sent)
+        await sg._hub_event(guild, event(kind, member=mid, n=len(sg._hub_seen[guild.id])))
+        return len(alerts.sent) > before
+
+    await sg.set_notices(guild, downed=False)
+    check(not await downed() and await downed(kind="ship_lost"), "each alert has its own switch")
+    await sg.set_notices(guild, downed=True, alert_when="ops")
+    fake.ops_data = []
+    sg._live_ops.clear()
+    check(not await downed(), "only during ops: none is running")
+    fake.ops_data = [make_op(20, state="live")]
+    sg._live_ops.clear()
+    check(await downed("m_kes"), "an op is running: anyone's alert")
+    await sg.set_notices(guild, alert_when="crew")
+    check(not await downed("m_kes") and await downed("m_ace") and await downed("m_vale"),
+          "only people in the op: signed up, or its commander")
+    sg._live_ops.clear()
+    real_ops, fake.ops = fake.ops, None
+
+    async def broken():
+        raise hub.HubError(0, "down")
+    fake.ops = broken
+    check(not await downed(), "can't tell whether an op is running: stays quiet")
+    fake.ops = real_ops
+    await sg.set_notices(guild, alert_when="any")
+
+    minute = (hub.now_ms() // 60000) % 1440
+    quiet = [(minute - 60) % 1440, (minute + 60) % 1440]
+    await sg.set_notices(guild, quiet=quiet)
+    check(not await downed(), "no alerts in quiet hours")
+    sent = len(channel.sent)
+    fake.ops_data = [make_op(21)]
+    await sg._hub_event(guild, event("event_scheduled", make_op(21)))
+    check(len(channel.sent) == sent and "21" not in await conf.hub_ops(), "a new op's card waits for quiet hours to end")
+    await sg.set_notices(guild, quiet=None)
+    await sg.ops_loop.coro(sg)
+    check("Cargo night" in card_text(channel.sent[-1]) and (await conf.hub_ops())["21"]["message_id"], "then it's posted")
+
+    await sg.set_notices(guild, card_when="hour")   # the op starts in three hours
+    sent = len(channel.sent)
+    fake.ops_data = [make_op(22)]
+    await sg._hub_event(guild, event("event_scheduled", make_op(22)))
+    check(len(channel.sent) == sent, "cards an hour before: too early")
+    fake.ops_data[0]["starts_at"] = hub.now_ms() + 50 * 60_000
+    await sg.ops_loop.coro(sg)
+    check(len(channel.sent) == sent + 1 and ui.is_card(channel.sent[-1]), "posted once it's within the hour")
+    check(hub.card_due({"state": "live", "starts_at": NOW + 10 ** 9}, "hour", NOW), "a live op's card is always due")
+
+    await sg.set_notices(guild, cards=False, card_when="posted")
+    sent = len(channel.sent)
+    fake.ops_data = [make_op(23)]
+    await sg._hub_event(guild, event("event_scheduled", make_op(23)))
+    await sg.ops_loop.coro(sg)
+    check(len(channel.sent) == sent, "no op cards")
+    await sg._hub_event(guild, event("event_starting", make_op(23)))
+    check(channel.sent[-1].content.endswith(": https://hub.example.org/#op=23") and len(channel.sent) == sent + 1,
+          f"the reminder links to the fleet page: {channel.sent[-1].content}")
+    lone = channel.sent[-1].id
+    await sg.set_notices(guild, start=False)
+    fake.ops_data = [make_op(23, state="live")]
+    await sg._hub_event(guild, event("event_started", make_op(23)))
+    check(len(channel.sent) == sent + 1, "start pings off")
+    fake.ops_data = [make_op(23, state="ended")]
+    await sg._hub_event(guild, event("event_ended", make_op(23)))
+    check(lone in channel.deleted and len(channel.sent) == sent + 1, "its reminder is still cleaned up")
+    await sg.set_notices(guild, reminder=False)
+    fake.ops_data = [make_op(24)]
+    await sg._hub_event(guild, event("event_starting", make_op(24)))
+    check(len(channel.sent) == sent + 1, "reminders off")
+
+    # the menu
+    ctx = await bot.get_context(FakeMessage(channel, "!starglance hub notices", author=brad))
+    await sg.hub_notices.callback(sg, ctx)
+    message = channel.sent[-1]
+    menu = message.view
+    text = card_text(menu)
+    check("### 🛰️ Fleet notices" in text and "**Op cards** · Off" in text and "**Someone's downed** · On" in text
+          and "**Quiet hours** · Off" in text and [b.label for b in card_buttons(menu)] == [
+              "Turn on", "Turn on", "Turn on", "Turn off", "Turn off", "Set hours"], text)
+
+    def click(member=brad):
+        return FakeInteraction(bot, guild, member, channel, message=message)
+    check(await menu.interaction_check(click()) and not await menu.interaction_check(click(alex)),
+          "only the admin who opened it")
+    await card_buttons(menu)[0].callback(click())
+    check((await sg.notices(guild))["cards"] and "**Op cards** · On" in card_text(menu), "a switch saves and redraws")
+    selects = [i for i in menu.walk_children() if isinstance(i, discord.ui.Select)]
+    i = click()
+    i.data = {"values": ["crew"]}
+    await selects[1].callback(i)
+    chosen = [o.value for s in menu.walk_children() if isinstance(s, discord.ui.Select) for o in s.options if o.default]
+    check((await sg.notices(guild))["alert_when"] == "crew" and chosen == ["posted", "crew"], f"a choice: {chosen}")
+    i = click()
+    await card_buttons(menu)[-1].callback(i)
+    check(isinstance(i.response.calls[-1][1], sg_mod.QuietModal), "Set hours opens a form")
+    i = click()
+    await menu.save_quiet(i, "late", "8am")
+    check(i.response.calls[-1][1].startswith("❓ I need two different times") and (await sg.notices(guild))["quiet"] is None,
+          "bad times change nothing")
+    await menu.save_quiet(click(), "11pm", "8:30")
+    check((await sg.notices(guild))["quiet"] == [1380, 510] and "**Quiet hours** · 11 PM to 8:30 AM (UTC)" in card_text(menu)
+          and "games admin timezone" in card_text(menu), card_text(menu))
+    check("**Notices** · Op cards, downed, ships lost · alerts only for people in a running op · quiet 11 PM to 8:30 AM"
+          in card_text(await sg.settings_view(guild)), await sg.notices_summary(guild))
+    await menu.save_quiet(click(), "", "")
+    check((await sg.notices(guild))["quiet"] is None, "empty: no quiet hours")
+    await conf.alerts_channel.set(None)
+    await menu.load()
+    check("Pick a channel first: `!starglance hub alerts #channel`" in card_text(menu)
+          and card_buttons(menu)[3].disabled and not card_buttons(menu)[0].disabled, "no alerts channel: says so")
+    await conf.notices.set({})
 
     # ================= catching up after a reconnect =================
     last = await conf.hub_last_t()

@@ -22,6 +22,8 @@ API key with the read scope, plus invites for `[p]fleet invite`). ButlerBot foll
 - posts one card per op in the ops channel, updated as it changes (signups, open places, live, ended with the
   after-action totals); a ping line for the ops role 30 minutes before, and one for the players when it starts;
 - posts short alerts (downed, ship lost) in an alerts channel, if one is set;
+- lets admins choose what it announces and when (`[p]starglance hub notices`: a switch per notice, how early op
+  cards appear, alerts only during ops, quiet hours);
 - answers `[p]fleet` / `/fleet` (who's on) and `[p]ops`, and gives the AI chat starglance_fleet and starglance_ops.
 The hub client and the card helpers are in hub.py.
 
@@ -55,10 +57,11 @@ import time
 import unicodedata
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from io import BytesIO
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import discord
@@ -703,7 +706,7 @@ class Starglance(commands.Cog):
         self.config = Config.get_conf(self, identifier=6203948175, force_registration=True)
         self.config.register_guild(ai=False, support_channels=[], human_role=None, threads={},
                                    hub={}, hub_error=None, hub_last_t=0, hub_links={}, hub_ops={},
-                                   ops_channel=None, ops_role=None, alerts_channel=None,
+                                   ops_channel=None, ops_role=None, alerts_channel=None, notices={},
                                    hosting={}, host_requests={}, issues_channel=None, issue_drafts={},
                                    issues_limit=DRAFTS_PER_DAY)
         self.root = cog_data_path(self) / "source"
@@ -723,6 +726,7 @@ class Starglance(commands.Cog):
         self._fleet_cache: Dict[int, Tuple[float, dict]] = {}
         self._op_locks: Dict[Tuple[int, int], asyncio.Lock] = {}
         self._alerted: Dict[Tuple[int, str, str], float] = {}
+        self._live_ops: Dict[int, Tuple[float, List[dict]]] = {}   # guild: (when read, its running ops)
         # hosting
         self._drafts: Dict[Tuple[int, int], dict] = {}       # (guild, user): what they typed, if it was refused
         self._provisioning: Dict[Tuple[int, str], asyncio.Task] = {}
@@ -1295,6 +1299,7 @@ class Starglance(commands.Cog):
         if client is not None:
             await client.close()
         self._fleet_cache.pop(gid, None)
+        self._live_ops.pop(gid, None)
 
     async def _set_hub_error(self, guild: discord.Guild, text: Optional[str]):
         if await self.config.guild(guild).hub_error() != text:
@@ -1442,12 +1447,62 @@ class Starglance(commands.Cog):
             op = {**summary, "summary": summary, "state": state, "commander": None}
             if kind == "event_ended" and data.get("report"):
                 op["report"] = {"minutes": data.get("minutes"), "totals": data.get("report")}
+        self._live_ops.pop(guild.id, None)
         await self.show_op(guild, op, kind=event.get("kind"), fresh=fresh)
+
+    # ---------- notices: what's announced, and when ----------
+
+    async def notices(self, guild: discord.Guild) -> dict:
+        return {**hublib.NOTICES, **(await self.config.guild(guild).notices() or {})}
+
+    async def set_notices(self, guild: discord.Guild, **changes):
+        async with self.config.guild(guild).notices() as saved:
+            saved.update(changes)
+
+    async def server_zone(self, guild: discord.Guild) -> Tuple[tzinfo, str]:
+        """The server's timezone, as set for game nights; UTC without one."""
+        gm = self.bot.get_cog("GameManager")
+        try:
+            name = await gm.config.guild(guild).timezone() if gm is not None else None
+            return (ZoneInfo(name), name) if name else (timezone.utc, "UTC")
+        except Exception:
+            return timezone.utc, "UTC"
+
+    async def quiet_now(self, guild: discord.Guild, notices: dict) -> bool:
+        if not notices["quiet"]:
+            return False
+        zone, _ = await self.server_zone(guild)
+        now = datetime.fromtimestamp(hublib.now_ms() / 1000, zone)
+        return hublib.in_quiet(notices["quiet"], now.hour * 60 + now.minute)
+
+    async def live_ops(self, guild: discord.Guild) -> List[dict]:
+        """The ops running now (read at most once a minute). Raises HubError."""
+        cached = self._live_ops.get(guild.id)
+        if cached and time.monotonic() - cached[0] < FLEET_CACHE_SECONDS:
+            return cached[1]
+        ops = [o for o in await self._ops(guild) if o.get("state") == "live"]
+        self._live_ops[guild.id] = (time.monotonic(), ops)
+        return ops
+
+    async def alert_allowed(self, guild: discord.Guild, kind: str, mid: str) -> bool:
+        """Whether this alert is switched on, outside quiet hours, and at a time alerts are wanted."""
+        notices = await self.notices(guild)
+        if not notices[hublib.ALERT_SWITCH[kind]] or await self.quiet_now(guild, notices):
+            return False
+        if notices["alert_when"] == "any":
+            return True
+        try:
+            ops = await self.live_ops(guild)
+        except hublib.HubError:
+            return False   # can't tell whether an op is running: stay quiet
+        return any(notices["alert_when"] == "ops" or hublib.in_op(op, mid) for op in ops)
 
     async def show_op(self, guild: discord.Guild, op: dict, *, kind: Optional[str] = None, fresh: bool = False):
         """
         Post or redraw an op's card in the ops channel, and send its pings: the ops role 30 minutes before, the
         players (or the role) when it starts. Finished ops are never posted, and their ping lines are deleted.
+        The server's notices decide which of these happen: a card that isn't due yet, or falls in quiet hours, is
+        posted by ops_loop later; with cards off, pings link to the fleet page instead.
         """
         conf = self.config.guild(guild)
         channel_id = await conf.ops_channel()
@@ -1455,25 +1510,29 @@ class Starglance(commands.Cog):
             return
         lock = self._op_locks.setdefault((guild.id, op["id"]), asyncio.Lock())
         async with lock:
-            records = await conf.hub_ops()
-            rec = records.get(str(op["id"]))
+            notices = await self.notices(guild)
+            rec = (await conf.hub_ops()).get(str(op["id"]))
             names, links = await self.who_is_who(guild, hublib.op_people(op))
             view = self.op_view(op, names, links)
             sig = hashlib.sha1(card_signature(view).encode()).hexdigest()
             state = op.get("state") or "posted"
+            finished = state in ("ended", "cancelled")
             if rec is None:
-                if state in ("ended", "cancelled"):
+                if finished:
                     return
-                channel = guild.get_channel_or_thread(channel_id)
-                if channel is None:
-                    return
-                try:
-                    message = await ui.send_card(channel, view)
-                except discord.HTTPException as e:
-                    log.warning("Couldn't post an op card in %s: %s", channel_id, e)
-                    return
-                rec = {"message_id": message.id, "channel_id": channel.id, "pings": [], "pinged": [],
-                       "sig": sig, "state": state, "at": hublib.now_ms()}
+                rec = {"message_id": None, "channel_id": channel_id, "pings": [], "pinged": [], "sig": ""}
+            if not rec.get("message_id"):   # no card yet
+                if not finished and notices["cards"] and hublib.card_due(op, notices["card_when"], hublib.now_ms()) \
+                        and not await self.quiet_now(guild, notices):
+                    channel = guild.get_channel_or_thread(channel_id)
+                    if channel is None:
+                        return
+                    try:
+                        message = await ui.send_card(channel, view)
+                    except discord.HTTPException as e:
+                        log.warning("Couldn't post an op card in %s: %s", channel_id, e)
+                        return
+                    rec.update(message_id=message.id, channel_id=channel.id, sig=sig)
             elif rec.get("sig") != sig and not rec.get("gone"):
                 channel = guild.get_channel_or_thread(rec["channel_id"])
                 try:
@@ -1487,9 +1546,9 @@ class Starglance(commands.Cog):
                     log.debug("Couldn't redraw op card %s: %s", rec["message_id"], e)
             rec["state"], rec["at"] = state, hublib.now_ms()
             if fresh and not rec.get("gone"):
-                if kind == "event_starting" and "starting" not in rec["pinged"]:
+                if kind == "event_starting" and notices["reminder"] and "starting" not in rec["pinged"]:
                     await self._op_ping(guild, rec, op, "starting", links, role=True)
-                elif kind == "event_started" and "started" not in rec["pinged"]:
+                elif kind == "event_started" and notices["start"] and "started" not in rec["pinged"]:
                     await self._op_ping(guild, rec, op, "started", links, role=False)
             if state in ("ended", "cancelled") and rec.get("pings"):
                 channel = guild.get_channel_or_thread(rec["channel_id"])
@@ -1500,6 +1559,8 @@ class Starglance(commands.Cog):
                     except discord.HTTPException:
                         pass
                 rec["pings"] = []
+            if not (rec.get("message_id") or rec["pinged"]):
+                return   # nothing announced yet
             async with conf.hub_ops() as saved:
                 saved[str(op["id"])] = rec
 
@@ -1517,14 +1578,16 @@ class Starglance(commands.Cog):
         title = discord.utils.escape_markdown(op.get("title") or "The op")
         text = (f"⏰ {' '.join(mentions)} **{title}** starts {hublib.stamp(op.get('starts_at'), 'R')}"
                 if which == "starting" else f"🚀 {' '.join(mentions)} **{title}** is forming up")
-        link = f"https://discord.com/channels/{guild.id}/{rec['channel_id']}/{rec['message_id']}"
+        link = f"https://discord.com/channels/{guild.id}/{rec['channel_id']}/{rec['message_id']}" \
+            if rec.get("message_id") else hublib.op_url(op)   # no card: the op on the fleet page
         channel = guild.get_channel_or_thread(rec["channel_id"])
         if channel is None:
             return
         pings = discord.AllowedMentions(everyone=False, users=[discord.Object(u) for u in users][:100],
                                         roles=[role_obj] if role and role_obj else False)
         try:
-            message = await channel.send(f"{text}: {link}", allowed_mentions=pings)
+            message = await channel.send(f"{text}: {link}" if link else f"{text}.", allowed_mentions=pings,
+                                         suppress_embeds=True)
             rec["pings"].append(message.id)
         except discord.HTTPException as e:
             log.debug("Couldn't send an op ping: %s", e)
@@ -1536,6 +1599,8 @@ class Starglance(commands.Cog):
             return
         last = self._alerted.get((guild.id, mid, kind))
         if last and time.monotonic() - last < ALERT_GAP_SECONDS:
+            return
+        if not await self.alert_allowed(guild, kind, mid):
             return
         self._alerted[(guild.id, mid, kind)] = time.monotonic()
         names, links = await self.who_is_who(guild)
@@ -2343,6 +2408,7 @@ class Starglance(commands.Cog):
             ("Op cards", mention(conf["ops_channel"]) or "Off"),
             ("Op reminders ping", ops_role.mention if ops_role else "Nobody (players still hear the start)"),
             ("Fleet alerts", mention(conf["alerts_channel"]) or "Off"),
+            ("Notices", await self.notices_summary(guild)),
         ]
         prefix = (await self.bot.get_valid_prefixes(guild))[0]
         problem = ui.line(ui.WARN, f"The hub: {conf['hub_error']}") if hub.get("url") and conf["hub_error"] else None
@@ -2605,6 +2671,32 @@ class Starglance(commands.Cog):
         await ctx.send(ui.line(ui.DONE, f"Fleet alerts go to {channel.mention}." if channel
                                else "Fleet alerts are off."))
 
+    @starglance_hub.command(name="notices", aliases=["notify"])
+    @checks.admin_or_permissions(manage_guild=True)
+    async def hub_notices(self, ctx: commands.Context):
+        """
+        Choose what's announced from the fleet, and when: a switch for op cards, the 30-minute reminder, the start
+        ping, downed and ship-lost alerts; how early op cards appear; alerts only during ops; and quiet hours.
+        """
+        view = NoticesView(self, ctx.guild, ctx.author.id)
+        await view.load()
+        view.message = await ui.send_card(ctx, view)
+
+    async def notices_summary(self, guild: discord.Guild) -> str:
+        """One line for the settings card: what's on, and any limits on when."""
+        n = await self.notices(guild)
+        on = [label for key, label in (("cards", "op cards"), ("reminder", "reminders"), ("start", "starts"),
+                                       ("downed", "downed"), ("lost", "ships lost")) if n[key]]
+        parts = ["all" if len(on) == 5 else ", ".join(on) or "none"]
+        if n["cards"] and n["card_when"] != "posted":
+            parts.append(f"cards {hublib.CARD_WHEN[n['card_when']][0].lower()}")
+        if (n["downed"] or n["lost"]) and n["alert_when"] != "any":
+            parts.append(f"alerts {hublib.ALERT_WHEN[n['alert_when']].lower()}")
+        if n["quiet"]:
+            parts.append(f"quiet {' to '.join(hublib.clock_text(m) for m in n['quiet'])}")
+        text = " · ".join(parts)
+        return text[:1].upper() + text[1:]
+
     # ---------- for everyone ----------
 
     async def fleet_board(self, guild: discord.Guild) -> Tuple[Optional[ui.Board], Optional[str]]:
@@ -2834,6 +2926,108 @@ class HubModal(discord.ui.Modal, title="Connect a Starglance hub"):
                                                                        color=ui.BRAND)))
             except (discord.HTTPException, AttributeError):
                 pass
+
+
+class QuietModal(discord.ui.Modal):
+    """Quiet hours: from and to, in the server's timezone. Both empty turns them off."""
+
+    def __init__(self, view: "NoticesView"):
+        super().__init__(title="Quiet hours")
+        self.view = view
+        quiet = view.notices["quiet"] or [None, None]
+        self.start, self.end = (discord.ui.TextInput(
+            required=False, max_length=10, placeholder=example,
+            default=hublib.clock_text(value) if value is not None else None)
+            for value, example in zip(quiet, ("11 PM", "8 AM")))
+        self.add_item(discord.ui.Label(text="From", component=self.start,
+                                       description=ui.truncate(f"In the server's timezone ({view.zone})", 100)))
+        self.add_item(discord.ui.Label(text="To", component=self.end, description="Leave both empty for none"))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.view.save_quiet(interaction, self.start.value or "", self.end.value or "")
+
+
+class NoticesView(ui.ExpiringCard):
+    """What the fleet announces here, and when (only the admin who opened it can use it)."""
+
+    expired_note = "Expired. Your changes are saved."
+
+    def __init__(self, cog: "Starglance", guild: discord.Guild, owner_id: int):
+        super().__init__(owner_id, timeout=840)
+        self.cog, self.guild = cog, guild
+        self.notices, self.zone, self.ops, self.alerts, self.prefix = dict(hublib.NOTICES), "UTC", False, False, "!"
+
+    async def load(self):
+        conf = self.cog.config.guild(self.guild)
+        self.notices = await self.cog.notices(self.guild)
+        self.zone = (await self.cog.server_zone(self.guild))[1]
+        self.ops, self.alerts = bool(await conf.ops_channel()), bool(await conf.alerts_channel())
+        self.prefix = (await self.cog.bot.get_valid_prefixes(self.guild))[0]
+        self.redraw()
+
+    def _switch(self, key: str, label: str, explain: str, ready: bool, needs: str) -> discord.ui.Section:
+        on = self.notices[key] and ready
+        button = discord.ui.Button(label="Turn off" if on else "Turn on", disabled=not ready)
+
+        async def flip(interaction: discord.Interaction):
+            await self._save(interaction, **{key: not self.notices[key]})
+        button.callback = flip
+        text = ui.two_line(f"**{label}** · {'On' if on else 'Off'}",
+                           explain if ready else f"Pick a channel first: `{self.prefix}starglance hub {needs} #channel`")
+        return discord.ui.Section(discord.ui.TextDisplay(text), accessory=button)
+
+    def _select(self, key: str, options: dict) -> discord.ui.Select:
+        select = discord.ui.Select(options=[discord.SelectOption(label=label, value=value,
+                                                                 default=value == self.notices[key])
+                                            for value, label in options.items()])
+
+        async def pick(interaction: discord.Interaction):
+            value = ((getattr(interaction, "data", None) or {}).get("values") or [None])[0]
+            await self._save(interaction, **({key: value} if value in options else {}))
+        select.callback = pick
+        return select
+
+    def build(self) -> discord.ui.Container:
+        quiet = self.notices["quiet"]
+        hours = discord.ui.Button(label="Set hours")
+
+        async def ask(interaction: discord.Interaction):
+            await interaction.response.send_modal(QuietModal(self))
+        hours.callback = ask
+        span = " to ".join(hublib.clock_text(m) for m in quiet) + f" ({self.zone})" if quiet else "Off"
+        return ui.card(
+            self._switch("cards", "Op cards", "A card for each op, kept up to date", self.ops, "ops"),
+            self._switch("reminder", "30-minute reminder", "Pings the ops role and the players going", self.ops, "ops"),
+            self._switch("start", "Op starting", "Pings the players going when it forms up", self.ops, "ops"),
+            self._switch("downed", "Someone's downed", "A line in the alerts channel, no ping", self.alerts, "alerts"),
+            self._switch("lost", "A ship's lost", "A line in the alerts channel, no ping", self.alerts, "alerts"),
+            ui.SEPARATOR,
+            ui.two_line("**Op cards appear**", "A live op always gets its card right away"),
+            [self._select("card_when", {k: v[0] for k, v in hublib.CARD_WHEN.items()})],
+            ui.two_line("**Downed and ship-lost alerts**", "When those lines are posted"),
+            [self._select("alert_when", hublib.ALERT_WHEN)],
+            discord.ui.Section(discord.ui.TextDisplay(ui.two_line(
+                f"**Quiet hours** · {span}",
+                "No alerts, and new op cards wait until after. Op reminders and starts still ping."
+                + (f" Set the server's timezone with `{self.prefix}games admin timezone`."
+                   if quiet and self.zone == "UTC" else ""))),
+                accessory=hours),
+            title=f"{TOPIC} Fleet notices", color=ui.BRAND, footer="Changes save as soon as you make them · Staff only")
+
+    async def _save(self, interaction: discord.Interaction, **changes):
+        if changes:
+            await self.cog.set_notices(self.guild, **changes)
+        await self.load()
+        await interaction.response.edit_message(view=self, allowed_mentions=ui.NO_PINGS)
+
+    async def save_quiet(self, interaction: discord.Interaction, start: str, end: str):
+        if not start.strip() and not end.strip():
+            return await self._save(interaction, quiet=None)
+        times = [hublib.parse_clock(start), hublib.parse_clock(end)]
+        if None in times or times[0] == times[1]:
+            return await ui.respond(interaction, ui.line(ui.ASK, "I need two different times, like 11 PM and 8 AM.",
+                                                         hint="Nothing was changed."))
+        await self._save(interaction, quiet=times)
 
 
 class ConnectView(ui.ExpiringCard):

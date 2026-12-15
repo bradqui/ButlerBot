@@ -63,6 +63,58 @@ def mask_key(key: str) -> str:
 
 
 # ==========================================
+#       NOTICES (what's announced, and when)
+# ==========================================
+
+# The defaults announce everything, at once. A server's own choices are laid over them.
+NOTICES = {"cards": True, "reminder": True, "start": True, "downed": True, "lost": True,
+           "card_when": "posted", "alert_when": "any", "quiet": None}   # quiet: [from, to] in minutes of the day
+CARD_WHEN = {"posted": ("As soon as it's posted", None), "day": ("A day before it starts", 24 * 3_600_000),
+             "hour": ("An hour before it starts", 3_600_000)}
+ALERT_WHEN = {"any": "Any time", "ops": "Only while an op is running", "crew": "Only for people in a running op"}
+ALERT_SWITCH = {"incapacitated": "downed", "ship_lost": "lost"}
+CLOCK_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$", re.I)
+
+
+def parse_clock(text: str) -> Optional[int]:
+    """A time of day in minutes: 11pm, 8:30 am, 23:00, 7. None if it isn't one."""
+    m = CLOCK_RE.match((text or "").strip())
+    if not m:
+        return None
+    hour, minute, half = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
+    if half:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if half == "pm" else 0)
+    return hour * 60 + minute if hour < 24 and minute < 60 else None
+
+
+def clock_text(minutes: int) -> str:
+    hour, minute = divmod(minutes, 60)
+    return f"{hour % 12 or 12}" + (f":{minute:02d}" if minute else "") + (" AM" if hour < 12 else " PM")
+
+
+def in_quiet(quiet: Optional[list], minute: int) -> bool:
+    """Whether a minute of the day falls in the quiet hours (which may run past midnight)."""
+    if not quiet:
+        return False
+    start, end = quiet
+    return start <= minute < end if start <= end else minute >= start or minute < end
+
+
+def card_due(op: dict, when: str, now: int) -> bool:
+    """Whether an op's card should be up yet: always once it's live, else within the chosen time of its start."""
+    lead = CARD_WHEN.get(when, CARD_WHEN["posted"])[1]
+    return lead is None or op.get("state") == "live" or not op.get("starts_at") or op["starts_at"] - now <= lead
+
+
+def in_op(op: dict, mid: str) -> bool:
+    """Whether a member is part of an op: its commander or deputy, or signed up (unless they can't come)."""
+    return mid in (op.get("commander"), op.get("deputy")) or any(
+        s.get("member") == mid and s.get("answer") != "cant" for s in op.get("signups") or [])
+
+
+# ==========================================
 #                 THE CLIENT
 # ==========================================
 

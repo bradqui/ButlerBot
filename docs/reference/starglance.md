@@ -160,6 +160,16 @@ Connect a hub: opens a private form for its address and an API key (the key neve
 
 Disconnect the hub and forget its API key.
 
+<a id="starglance-hub-notices"></a>
+### !starglance hub notices
+
+`!starglance hub notices`
+
+**Who:** admins, or anyone with the manage guild permission · **Also:** `!starglance hub notify`
+
+Choose what's announced from the fleet, and when: a switch for op cards, the 30-minute reminder, the start
+ping, downed and ship-lost alerts; how early op cards appear; alerts only during ops; and quiet hours.
+
 <a id="starglance-hub-ops"></a>
 ### !starglance hub ops
 

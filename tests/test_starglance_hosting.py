@@ -95,6 +95,7 @@ async def main():
     await bot.add_cog(sg)
     sg.refresh_loop.cancel()
     sg.ops_loop.cancel()
+    sg.hosting_loop.cancel()
     sg_mod.PROVISION_POLL_SECONDS = 0
     fake = FakeSpaceport()
 
@@ -123,8 +124,8 @@ async def main():
 
     i = FakeInteraction(bot, guild, alex, desk)
     await sg.on_host_button(i, "terms", guild.id, None)
-    check(i.response.calls[-1][1].startswith("**Starglance hub hosting: terms**") and "`!starglance hosting terms`"
-          in i.response.calls[-1][1] and i.response.calls[-1][2]["ephemeral"], "the terms, privately, real prefix")
+    check(i.response.calls[-1][1].startswith("**Starglance hub hosting: terms**") and "3. **Stay in our Discord server.**"
+          in i.response.calls[-1][1] and i.response.calls[-1][2]["ephemeral"], "the terms, privately")
 
     # ================= the form =================
     i = FakeInteraction(bot, guild, alex, desk)
@@ -289,6 +290,7 @@ async def main():
     await sg2.cog_load()
     sg2.refresh_loop.cancel()
     sg2.ops_loop.cancel()
+    sg2.hosting_loop.cancel()
     await sg2._provisioning[(guild.id, "0000beef")]
     check((await sg.config.guild(guild).host_requests())["0000beef"]["state"] == "approved"
           and ("echo", "Echo", "Discord: Alex") in fake.created, "a hub being made when the bot restarted is finished")
@@ -303,19 +305,15 @@ async def main():
 
     # ================= the AI knows these are its own settings =================
     lines = "\n".join(await sg.guide_prompt_lines(guild))
-    check("look up your `starglance hosting` commands" in lines and "replaces the whole text" in lines, lines)
+    check("look up your `starglance hosting` commands" in lines and "add, edit or remove one term" in lines, lines)
     other = FakeGuild(guild.id + 1)
     check("hosting requests" not in "\n".join(await sg.guide_prompt_lines(other)), "only where hosting is set up")
 
     # ================= settings =================
     text = card_text(await sg.hosting_view(guild))
     check("**Front desk** · <#600>" in text and "**Staff channel** · <#601>" in text and "**Staff role** · <@&77>" in text
-          and "**Terms** · The starter draft (edit it)" in text and "**Spaceport** · Connected · " in text
+          and "**Terms** · 9 terms (the starter draft)" in text and "**Spaceport** · Connected · " in text
           and "of 650 orgs" in text, text)
-    await sg.hosting_terms.callback(sg, ctx, text="Be excellent to each other.")
-    check((await sg.terms_text(guild)) == "Be excellent to each other.", "own terms")
-    await sg.hosting_terms.callback(sg, ctx, text="reset")
-    check((await sg.terms_text(guild)).startswith("**Starglance hub hosting: terms**"), "reset to the draft")
 
     async def no_spaceport():
         return None

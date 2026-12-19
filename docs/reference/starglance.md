@@ -86,6 +86,43 @@ Turn the AI's Starglance knowledge (docs, code and GitHub issues) on or off in t
 
 Hosting requests: orgs ask for a Starglance hub, staff approve, and Spaceport creates it.
 
+<a id="starglance-hosting-hub"></a>
+### !starglance hosting hub
+
+`!starglance hosting hub <which>`
+
+**Who:** admins, or anyone with the manage guild permission
+
+One hosted hub, by its address, name or owner: message the owner, change them, or turn the hub off or on.
+
+<a id="starglance-hosting-hubs"></a>
+### !starglance hosting hubs
+
+`!starglance hosting hubs`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Every hosted hub and who's responsible for it.
+
+<a id="starglance-hosting-leaving"></a>
+### !starglance hosting leaving
+
+`!starglance hosting leaving <when>`
+
+**Who:** admins, or anyone with the manage guild permission
+
+What happens to a hub when the person responsible for it leaves this server: `24h` or `2 days` turns it off
+that long after, `now` at once, and `off` never (staff are told either way). Its data is always kept.
+
+<a id="starglance-hosting-link"></a>
+### !starglance hosting link
+
+`!starglance hosting link <address> <member>`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Set who's responsible for a hosted hub. Also adds a hub that wasn't requested here.
+
 <a id="starglance-hosting-queue"></a>
 ### !starglance hosting queue
 
@@ -117,12 +154,74 @@ only staff can see). Make the desk read-only for members so the card stays on to
 <a id="starglance-hosting-terms"></a>
 ### !starglance hosting terms
 
-`!starglance hosting terms [text]`
+`!starglance hosting terms`
 
 **Who:** admins, or anyone with the manage guild permission
 
-Show the hosting terms, set them (type them, or attach a .txt file), or `reset` them to the starter draft.
-Requesters must agree to them.
+Edit the hosting terms in a menu: add, change, move or remove one term at a time.
+
+<a id="starglance-hosting-terms-add"></a>
+### !starglance hosting terms add
+
+`!starglance hosting terms add <text>`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Add a term at the end. Start with a title and a colon if you like: `Backups: We keep them for 14 days.`
+
+<a id="starglance-hosting-terms-edit"></a>
+### !starglance hosting terms edit
+
+`!starglance hosting terms edit <number> <text>`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Replace one term's text, by its number. It keeps its title unless you give a new one: `Title: the text`.
+
+<a id="starglance-hosting-terms-import"></a>
+### !starglance hosting terms import
+
+`!starglance hosting terms import`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Replace all the terms with an attached .txt or .md file: numbered terms, or one per paragraph.
+
+<a id="starglance-hosting-terms-remove"></a>
+### !starglance hosting terms remove
+
+`!starglance hosting terms remove <number>`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Remove one term, by its number.
+
+<a id="starglance-hosting-terms-reset"></a>
+### !starglance hosting terms reset
+
+`!starglance hosting terms reset`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Go back to the starter draft. Your own terms are gone then.
+
+<a id="starglance-hosting-terms-show"></a>
+### !starglance hosting terms show
+
+`!starglance hosting terms show`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Show the hosting terms the way requesters read them.
+
+<a id="starglance-hosting-unlink"></a>
+### !starglance hosting unlink
+
+`!starglance hosting unlink <address>`
+
+**Who:** admins, or anyone with the manage guild permission
+
+Stop keeping track of a hub, for one that was removed on Spaceport. The hub itself isn't touched.
 
 <a id="starglance-hub"></a>
 ### !starglance hub

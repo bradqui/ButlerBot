@@ -1,12 +1,13 @@
 """
 Starglance hosting requests: the client for Spaceport's provisioning API (its README, "Provisioning"), the checks a
-request goes through, the starter hosting terms, and the staff card. The cog (starglance.py) does the Discord side:
+request goes through, the hosting terms, the staff card, and the card of a hosted hub (who's responsible for it). The cog (starglance.py) does the Discord side:
 the front-desk card, the request form, staff buttons, and delivering the setup link.
 
 Spaceport's API (on its own Docker network, Bearer key): `GET /api/provision/check?slug=` (ok, reason, orgs, max,
 full, domain), `POST /api/provision/orgs` {slug, name, note} (202; 409 while another action runs; 507 when full;
-400 with a reason), `GET /api/provision/orgs/<slug>` (creating | failed + error | starting | ready, url, claimed,
-link while nobody has used it).
+400 with a reason), `GET /api/provision/orgs/<slug>` (creating | failed + error | starting | ready | paused |
+switching, url, claimed, link while nobody has used it; 403 for an org made by hand), and from 0.9.0
+`POST /api/provision/orgs/<slug>/pause` and `/resume` {note} (202; 200 when it's that way already; 409; 403).
 """
 
 import re
@@ -23,16 +24,111 @@ RSI_ORG_RE = re.compile(r"^(?:https?://)?(?:www\.)?robertsspaceindustries\.com/(
 RSI_SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
 OPEN_STATES = ("pending", "creating", "failed")
 
-DEFAULT_TERMS = """**Starglance hub hosting: terms** (a starting draft: staff, edit these with `[p]starglance hosting terms`)
+# The terms are a list of {title, text}, kept as {"intro", "items"} in the cog's `hosting` config, so staff can add,
+# edit, move and remove one at a time. Before 2026-12-19 they were one text: load_terms reads those too.
+TERMS_HEAD = "**Starglance hub hosting: terms**"
+TERM_TITLE_MAX = 80
+TERM_TEXT_MAX = 1500
+INTRO_MAX = 500
+TERMS_COUNT_MAX = 25              # a select menu's options
 
-1. **What you get.** Your org gets its own Starglance hub at its own address, run on our server. It's free, offered by volunteers, and comes with no promise of uptime or support hours.
-2. **Who can ask.** One hub per Star Citizen org. Whoever asks becomes the hub's first admin and is responsible for it.
-3. **Using it.** Keep it to Starglance and your org. Nothing illegal, hateful or harassing, and nothing that breaks Discord's, RSI's or CIG's rules.
-4. **Your data.** The hub keeps what Starglance sends it (members' names, what they share from the game, ops and reports). We back it up and only look at it to keep the hub running or when the law requires it. We don't sell or share it.
-5. **Inactive hubs.** A hub nobody has signed in to for 90 days may be removed after we've tried to reach its admins.
-6. **Leaving.** Your admins can ask us to close the hub at any time (Admin → Settings on the hub). We can give you an export first, so you can run it yourselves.
-7. **Removal.** We may suspend or remove a hub that breaks these terms. Where we can, we'll tell its admins first.
-8. **Changes.** We may change these terms; we'll post the new version here before it applies."""
+MEMBER_TERM = {
+    "title": "Stay in our Discord server",
+    "text": "Whoever is responsible for the hub must stay in this Discord server: it's how we reach you about it. If "
+            "they leave, the hosting ends and the hub is turned off. If someone else in your org should take it over, "
+            "ask staff to change that first."}
+DEFAULT_TERMS = [
+    {"title": "What you get", "text": "Your org gets its own Starglance hub at its own address, run on our server. "
+     "It's free, offered by volunteers, and comes with no promise of uptime or support hours."},
+    {"title": "Who can ask", "text": "One hub per Star Citizen org. Whoever asks becomes the hub's first admin and is "
+     "responsible for it."},
+    MEMBER_TERM,
+    {"title": "Using it", "text": "Keep it to Starglance and your org. Nothing illegal, hateful or harassing, and "
+     "nothing that breaks Discord's, RSI's or CIG's rules."},
+    {"title": "Your data", "text": "The hub keeps what Starglance sends it (members' names, what they share from the "
+     "game, ops and reports). We back it up and only look at it to keep the hub running or when the law requires it. "
+     "We don't sell or share it."},
+    {"title": "Inactive hubs", "text": "A hub nobody has signed in to for 90 days may be removed after we've tried to "
+     "reach its admins."},
+    {"title": "Leaving", "text": "Your admins can ask us to close the hub at any time (Admin → Settings on the hub). "
+     "We can give you an export first, so you can run it yourselves."},
+    {"title": "Removal", "text": "We may suspend or remove a hub that breaks these terms. Where we can, we'll tell its "
+     "admins first."},
+    {"title": "Changes", "text": "We may change these terms; we'll post the new version here before it applies."},
+]
+# Does a text already say the owner has to stay in the server?
+MEMBER_RE = re.compile(r"\b(?:discord|server)\b[^.\n]*\b(?:leav\w*|left|stay\w*|remain\w*|member)\b"
+                       r"|\b(?:leav\w*|left|stay\w*|remain\w*|member)\b[^.\n]*\b(?:discord|server)\b", re.I)
+_TERM_START = re.compile(r"^\s*\d{1,2}[.)]\s+(.*)$")
+_BOLD_TITLE = re.compile(r"^\*\*(.+?)\*\*[.:]?\s*(.*)$", re.S)
+_PLAIN_TITLE = re.compile(r"^([^.:!?\n]{2,60}):\s+(\S.*)$", re.S)
+
+
+def split_term(text: str) -> dict:
+    """One term from text: `**Title.** The rest` or `Title: the rest`; otherwise it has no title."""
+    text = (text or "").strip()
+    m = _BOLD_TITLE.match(text)
+    if m is None or not m.group(2):
+        m = _PLAIN_TITLE.match(text)
+    if m is None:
+        return {"title": "", "text": text}
+    return {"title": m.group(1).strip().rstrip(".:")[:TERM_TITLE_MAX], "text": m.group(2).strip()}
+
+
+def parse_terms(text: str) -> dict:
+    """A whole text as terms: numbered ones, or else a term per paragraph. What's above the first is the intro."""
+    intro: List[str] = []
+    items: List[str] = []
+    for line in (text or "").strip().splitlines():
+        m = _TERM_START.match(line)
+        if m:
+            items.append(m.group(1))
+        elif items:
+            items[-1] += "\n" + line
+        else:
+            intro.append(line)
+    if not items:
+        items, intro = [p for p in re.split(r"\n\s*\n", text or "") if p.strip()], []
+    above = "\n".join(intro).strip()
+    if above.startswith(TERMS_HEAD):   # our own heading, with the starter draft's note
+        above = above[len(TERMS_HEAD):].strip()
+        above = re.sub(r"^\(a starting draft:[^\n]*\)", "", above).strip()
+    if items and items[0].strip().startswith(TERMS_HEAD) and len(items) > 1:
+        items = items[1:]
+    if len(items) > TERMS_COUNT_MAX:   # nothing is dropped: the last one holds the rest
+        items = items[:TERMS_COUNT_MAX - 1] + ["\n\n".join(items[TERMS_COUNT_MAX - 1:])]
+    return {"intro": above, "items": [split_term(i) for i in items]}
+
+
+def load_terms(raw) -> dict:
+    """The saved terms: None is the starter draft; a text from before they were a list gets the server rule added."""
+    if isinstance(raw, dict):
+        return {"intro": raw.get("intro") or "", "items": [dict(t) for t in raw.get("items") or []]}
+    if not raw:
+        return {"intro": "", "items": [dict(t) for t in DEFAULT_TERMS]}
+    terms = parse_terms(str(raw))
+    if not MEMBER_RE.search(str(raw)) and len(terms["items"]) < TERMS_COUNT_MAX:
+        terms["items"].append(dict(MEMBER_TERM))
+    return terms
+
+
+def term_name(term: dict, limit: int = 60) -> str:
+    """What to call a term in a list: its title, or how it starts."""
+    text = term.get("title") or " ".join((term.get("text") or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def terms_markdown(terms: dict) -> str:
+    """The terms as members read them."""
+    lines = [TERMS_HEAD]
+    if terms.get("intro"):
+        lines += ["", terms["intro"]]
+    lines.append("")
+    for n, term in enumerate(terms["items"], 1):
+        title = term.get("title") or ""
+        head = f"**{title}{'' if title[-1:] in '.!?' else '.'}** " if title else ""
+        lines.append(f"{n}. {head}{term.get('text') or ''}")
+    return "\n".join(lines)
 
 
 def normalize_slug(text: str) -> str:
@@ -111,6 +207,18 @@ class SpaceportClient:
     async def status(self, slug: str) -> dict:
         return (await self._call("GET", f"/api/provision/orgs/{slug}"))[1]
 
+    async def switch(self, slug: str, what: str, note: str) -> dict:
+        """Ask for a `pause` or `resume`. It's done when status() stops saying `switching`."""
+        try:
+            return (await self._call("POST", f"/api/provision/orgs/{slug}/{what}", json={"note": note}))[1]
+        except SpaceportError as e:
+            if e.status == 404 and e.text == "Not found.":   # no such route
+                raise SpaceportError(501, "Spaceport needs version 0.9.0 to turn hubs off and on. Update it first.")
+            if e.status == 403:
+                raise SpaceportError(403, "It was added by hand on Spaceport, so I can't: use Pause and Resume on "
+                                          "the Spaceport page.")
+            raise
+
 
 # ==========================================
 #              THE STAFF CARD
@@ -149,5 +257,60 @@ def request_blocks(req: dict, domain: str, member, joined_at=None) -> List[str]:
     elif state == "denied":
         blocks.append(f"**Denied by <@{req['by']}>**" + (f"\n-# {clean_line(req['reason'], 300)}" if req.get("reason") else ""))
     elif state == "cancelled":
-        blocks.append("**Withdrawn**")
+        blocks.append("**Withdrawn**" + (f"\n-# {clean_line(req['reason'], 300)}" if req.get("reason") else ""))
+    return blocks
+
+
+# ==========================================
+#               A HOSTED HUB
+# ==========================================
+
+LEAVE_HOURS = 24                  # from the owner leaving the server to the hub being turned off
+
+
+def hours_text(hours: int) -> str:
+    if hours % 24 == 0 and hours > 24:
+        return f"{hours // 24} days"
+    return "1 hour" if hours == 1 else f"{hours} hours"
+
+
+def parse_leave(text: str):
+    """When a hub is turned off after its owner leaves: hours (0: at once), None for never, or False if unreadable."""
+    text = (text or "").strip().lower()
+    if text in ("off", "never", "no"):
+        return None
+    if text in ("now", "at once", "immediately"):
+        return 0
+    m = re.fullmatch(r"(\d{1,3})\s*(h|hour|hours|d|day|days)?", text)
+    if m is None:
+        return False
+    hours = int(m.group(1)) * (24 if (m.group(2) or "h").startswith("d") else 1)
+    return hours if hours <= 30 * 24 else False
+
+
+def hub_blocks(hub: dict, slug: str, domain: str, present: bool, busy: Optional[str] = None) -> List[str]:
+    """A hosted hub's card: where it is, whether it's on, who's responsible, and what happens if they left."""
+    at = lambda ms, style="R": f"<t:{int(ms) // 1000}:{style}>"  # noqa: E731
+    on = hub.get("state") != "off"
+    if on:
+        detail = "On"
+    else:
+        detail = "Off" + (f" since {at(hub['off_since'], 'f')}" if hub.get("off_since") else "")
+        if hub.get("reason"):
+            detail += f" · {clean_line(hub['reason'], 300)}"
+    blocks = [f"**{slug}.{domain}**\n-# {detail}"]
+    where = "in the server" if present else (f"left the server {at(hub['left'])}" if hub.get("left")
+                                             else "not in the server")
+    blocks.append(f"**Owner: {hub.get('who') or hub['user']}**\n-# <@{hub['user']}> · {where}")
+    if busy:
+        blocks.append(f"⏳ **{busy}**")
+    elif hub.get("error"):
+        again = f" Trying again {at(hub['off_at'])}." if hub.get("off_at") else ""
+        blocks.append(f"❌ **That didn't work**\n-# {clean_line(hub['error'], 300)}{again}")
+    elif on and hub.get("left") and hub.get("off_at"):
+        blocks.append(f"⚠️ **Turns off {at(hub['off_at'])}**\n-# Unless they come back, or someone else takes it over")
+    elif on and hub.get("left"):
+        blocks.append("**Staying on without its owner**\n-# Change the owner so there's someone to reach")
+    if hub.get("hand"):
+        blocks.append("-# Added by hand on Spaceport: turn it off and on there.")
     return blocks

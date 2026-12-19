@@ -39,9 +39,13 @@ class Response:
 
 class FakeSpaceport:
     def __init__(self):
-        self.orgs = {"bravo": "ready", "echo": "ready"}
+        self.states = {"bravo": "ready", "echo": "ready"}
         self.by_hand = {"handmade"}
         self.calls, self.fail, self.busy, self.during = [], None, 0, None
+        self.listed = None   # what the list of every org says (None: a Spaceport from before it could)
+
+    async def orgs(self):
+        return self.listed
 
     async def check(self, slug):
         return {"orgs": 2, "max": 650, "full": False, "domain": "example.org"}
@@ -53,17 +57,17 @@ class FakeSpaceport:
             raise host.SpaceportError(409, "Wait for “Back up every org” to finish.")
         if self.fail:
             raise self.fail
-        self.orgs[slug] = ("switching", "paused" if what == "pause" else "ready")
+        self.states[slug] = ("switching", "paused" if what == "pause" else "ready")
         return {"slug": slug, "state": "switching"}
 
     async def status(self, slug):
         if slug in self.by_hand:
             raise host.SpaceportError(403, "That org wasn't made through provisioning.")
-        if slug not in self.orgs:
+        if slug not in self.states:
             raise host.SpaceportError(404, "No such org.")
-        state = self.orgs[slug]
+        state = self.states[slug]
         if isinstance(state, tuple):
-            self.orgs[slug] = state[1]
+            self.states[slug] = state[1]
             if self.during:
                 during, self.during = self.during, None
                 await during()
@@ -200,6 +204,9 @@ async def main():
     check(shown.startswith("**Starglance hub hosting: terms**\n\nPlease read these.\n\n1. **What you get.** Your org")
           and "4. **Stay in our Discord server.** Whoever" in shown, shown)
 
+    await button(view, "Close").callback(act())
+    check(menu.id in staff.deleted and view.is_finished(), "Close takes the menu away")
+
     # commands: what the AI chat can run for staff
     await sg.terms_add.callback(sg, ctx, text="Size: One hub holds about 100 people.")
     check(staff.sent[-1].content == "✅ Added term 5: Size", staff.sent[-1].content)
@@ -227,8 +234,6 @@ async def main():
           "a file replaces them all")
     ctx.message.attachments = []
     await sg.save_terms(guild, {"items": [{"title": f"Term {n}", "text": "x" * 300} for n in range(25)]})
-    await view.load()
-    await button(view, "All terms" if view.picked is not None else "Preview").callback(act())
     full = sg_mod.TermsView(sg, guild, brad.id)
     await full.load()
     await ui.send_card(staff, full)   # (the harness checks it against Discord's limits)
@@ -262,7 +267,23 @@ async def main():
     check((await sg._find_hub(guild, "zulu"))[0] is None, "not found")
     await sg.hosting_hubs.callback(sg, ctx)
     text = card_text(staff.sent[-1])
-    check("**Bravo Org**\n-# bravo.starglance.app · Alex (@Alex) · <@2>" in text, text)
+    check("**Bravo Org**\n-# bravo.starglance.app · Alex (@Alex) · <@2>" in text
+          and "⚠️ This only shows hubs with an owner. Update Spaceport to 0.10.0" in text, text)
+    fake.listed = [
+        {"slug": "bravo", "name": "Bravo Renamed", "url": "", "state": "paused", "mine": True},
+        {"slug": "test", "name": "Test Wing", "url": "", "state": "healthy", "mine": False},
+        {"slug": "zeta", "name": "Zeta", "url": "", "state": "unhealthy", "mine": False}]
+    await sg.hosting_hubs.callback(sg, ctx)
+    text = card_text(staff.sent[-1])
+    check("4 hubs, 2 without an owner" in text and "**Bravo Renamed**\n-# bravo.starglance.app · Alex (@Alex) · <@2> · off"
+          in text and "**Test Wing**\n-# test.starglance.app · no owner yet\n" in text
+          and "**Zeta**\n-# zeta.starglance.app · no owner yet · ⚠️ unhealthy" in text
+          and "**handmade**\n-# handmade.starglance.app · Kim (@Kim) · <@3> · not on Spaceport any more" in text
+          and "`!starglance hosting link <address> @member` sets an owner" in text, text)
+    await sg.hosting_hub.callback(sg, ctx, which="Test Wing")
+    check(staff.sent[-1].content == "❓ **Test Wing** has no owner yet.\n-# Set one first: "
+                                    "`!starglance hosting link test @member`", staff.sent[-1].content)
+    fake.listed = None
     await sg.hosting_hub.callback(sg, ctx, which="bravo")
     card = staff.sent[-1]
     check("**Owner: Alex (@Alex)**\n-# <@2> · in the server" in card_text(card)
@@ -308,7 +329,7 @@ async def main():
         await i.response.calls[-1][1].on_text(i2, "Maintenance")
     finally:
         sg_mod.asyncio.sleep = real_sleep
-    check(fake.calls[-1] == ("bravo", "pause", "Maintenance") and fake.orgs["bravo"] == "paused"
+    check(fake.calls[-1] == ("bravo", "pause", "Maintenance") and fake.states["bravo"] == "paused"
           and (await hub())["state"] == "off" and "· Maintenance" in card_text(card) and card_color(card) == ui.MUTED
           and [b.label for b in card_buttons(card)] == ["Message owner", "Turn on", "Change owner"], card_text(card))
     check("has been turned off by the hosting staff.\n> Maintenance" in alex.dms[-1].content
@@ -354,11 +375,11 @@ async def main():
         await sg._check_hub(guild, slug)
     await leave_and_expire()
     h = await hub()
-    check(h["state"] == "off" and fake.orgs["bravo"] == "paused" and "is off now: its owner left the server."
+    check(h["state"] == "off" and fake.states["bravo"] == "paused" and "is off now: its owner left the server."
           in staff.sent[-1].content, staff.sent[-1].content)
     guild.members.append(alex)
     await sg._check_hub(guild, "bravo")   # the loop notices, even if the bot missed them joining
-    check((await hub())["state"] == "on" and fake.orgs["bravo"] == "ready" and "is on again." in staff.sent[-1].content
+    check((await hub())["state"] == "on" and fake.states["bravo"] == "ready" and "is on again." in staff.sent[-1].content
           and alex.dms[-1].content.startswith("🛰️ Welcome back."), staff.sent[-1].content)
 
     # Spaceport refuses: told once, tried again later
@@ -403,7 +424,7 @@ async def main():
         await sg.on_member_join(kim)
     fake.during = back
     await leave_and_expire(who=kim)
-    check((await hub())["state"] == "on" and fake.orgs["bravo"] == "ready", "back in the middle of it: on again")
+    check((await hub())["state"] == "on" and fake.states["bravo"] == "ready", "back in the middle of it: on again")
 
     # by hand on Spaceport: staff are told, nothing is turned off
     guild.members.remove(kim)

@@ -7,7 +7,8 @@ Spaceport's API (on its own Docker network, Bearer key): `GET /api/provision/che
 full, domain), `POST /api/provision/orgs` {slug, name, note} (202; 409 while another action runs; 507 when full;
 400 with a reason), `GET /api/provision/orgs/<slug>` (creating | failed + error | starting | ready | paused |
 switching, url, claimed, link while nobody has used it; 403 for an org made by hand), and from 0.9.0
-`POST /api/provision/orgs/<slug>/pause` and `/resume` {note} (202; 200 when it's that way already; 409; 403).
+`POST /api/provision/orgs/<slug>/pause` and `/resume` {note} (202; 200 when it's that way already; 409; 403), and
+from 0.10.0 `GET /api/provision/orgs` (every org: slug, name, url, state, mine).
 """
 
 import re
@@ -206,6 +207,16 @@ class SpaceportClient:
 
     async def status(self, slug: str) -> dict:
         return (await self._call("GET", f"/api/provision/orgs/{slug}"))[1]
+
+    async def orgs(self) -> Optional[List[dict]]:
+        """Every org on Spaceport, also those made by hand: slug, name, url, state, mine (made through this API).
+        None when Spaceport is older than 0.10.0 and can't say."""
+        try:
+            return (await self._call("GET", "/api/provision/orgs"))[1].get("orgs") or []
+        except SpaceportError as e:
+            if e.status == 404:
+                return None
+            raise
 
     async def switch(self, slug: str, what: str, note: str) -> dict:
         """Ask for a `pause` or `resume`. It's done when status() stops saying `switching`."""

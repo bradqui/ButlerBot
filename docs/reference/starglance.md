@@ -102,7 +102,7 @@ One hosted hub, by its address, name or owner: message the owner, change them, o
 
 **Who:** admins, or anyone with the manage guild permission
 
-Every hosted hub and who's responsible for it.
+Every hub on Spaceport, also those added there by hand, and who's responsible for each.
 
 <a id="starglance-hosting-leaving"></a>
 ### !starglance hosting leaving

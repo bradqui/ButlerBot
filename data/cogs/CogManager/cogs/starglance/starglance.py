@@ -2465,8 +2465,13 @@ class Starglance(commands.Cog):
             return hits[0], None
         if hits:
             return None, ui.line(ui.ASK, "That fits more than one hub: " + ", ".join(f"`{h}`" for h in hits[:10]) + ".")
+        prefix = (await self.bot.get_valid_prefixes(guild))[0]
+        for org in (await self._all_orgs())[0] or []:
+            if org["slug"] == slug or org["name"].lower() == low:
+                return None, ui.line(ui.ASK, f"**{discord.utils.escape_markdown(org['name'])}** has no owner yet.",
+                                     hint=f"Set one first: `{prefix}starglance hosting link {org['slug']} @member`")
         return None, ui.line(ui.ASK, "I don't know a hosted hub like that.",
-                             hint="`starglance hosting hubs` lists them; `starglance hosting link` adds one.")
+                             hint=f"`{prefix}starglance hosting hubs` lists them.")
 
     async def hub_view(self, guild: discord.Guild, slug: str, hub: dict) -> ui.CardView:
         busy = self._hub_busy.get((guild.id, slug))
@@ -3239,20 +3244,53 @@ class Starglance(commands.Cog):
     @starglance_hosting.command(name="hubs")
     @checks.admin_or_permissions(manage_guild=True)
     async def hosting_hubs(self, ctx: commands.Context):
-        """Every hosted hub and who's responsible for it."""
+        """Every hub on Spaceport, also those added there by hand, and who's responsible for each."""
         domain = await self._domain(ctx.guild)
-        rows = []
-        for slug, hub in sorted((await self.config.guild(ctx.guild).hosted()).items(),
-                                key=lambda kv: (kv[1].get("name") or kv[0]).lower()):
-            state = "off" if hub.get("state") == "off" else (
-                f"owner left, turns off <t:{hub['off_at'] // 1000}:R>" if hub.get("off_at")
-                else "owner left" if hub.get("left") else "")
-            parts = (f"{slug}.{domain}", hub.get("who"), f"<@{hub['user']}>", state)
-            rows.append(ui.row(f"**{discord.utils.escape_markdown(hub.get('name') or slug)}**",
-                               " · ".join(p for p in parts if p)))
+        hubs = await self.config.guild(ctx.guild).hosted()
+        orgs, problem = await self._all_orgs()
+        there = {o["slug"]: o for o in orgs or []}
+        names = {slug: (there.get(slug) or {}).get("name") or (hubs.get(slug) or {}).get("name") or slug
+                 for slug in {*hubs, *there}}
+        rows, unowned = [], 0
+        for slug in sorted(names, key=lambda k: names[k].lower()):
+            hub, org = hubs.get(slug), there.get(slug)
+            off = org["state"] == "paused" if org else (hub or {}).get("state") == "off"
+            parts = [f"{slug}.{domain}"]
+            if hub is None:
+                unowned += 1
+                parts.append("no owner yet")
+            else:
+                parts += [hub.get("who"), f"<@{hub['user']}>"]
+            if off:
+                parts.append("off")
+            elif org and org["state"] not in ("healthy", "starting"):
+                parts.append(f"⚠️ {org['state']}")
+            if hub and orgs is not None and org is None:
+                parts.append("not on Spaceport any more")
+            elif hub and not off and hub.get("left"):
+                parts.append(f"owner left, turns off <t:{hub['off_at'] // 1000}:R>" if hub.get("off_at")
+                             else "owner left")
+            rows.append(ui.row(f"**{discord.utils.escape_markdown(names[slug])}**", " · ".join(p for p in parts if p)))
         prefix = (await self.bot.get_valid_prefixes(ctx.guild))[0]
-        await ui.Board(f"{TOPIC} Hosted hubs", rows, color=ui.BRAND, empty="No hubs yet.",
-                       footer=f"`{prefix}starglance hosting hub <address>` opens one · Staff only").send(ctx)
+        header = ui.line(ui.WARN, problem) if problem else (
+            f"{ui.plural(len(rows), 'hub')}, {unowned} without an owner" if unowned else None)
+        footer = (f"`{prefix}starglance hosting link <address> @member` sets an owner" if unowned
+                  else f"`{prefix}starglance hosting hub <address>` opens one") + " · Staff only"
+        await ui.Board(f"{TOPIC} Hosted hubs", rows, color=ui.BRAND, empty="No hubs yet.", header=header,
+                       footer=footer).send(ctx)
+
+    async def _all_orgs(self) -> Tuple[Optional[List[dict]], Optional[str]]:
+        """(every org on Spaceport, None), or (None, why only the hubs with an owner can be shown)."""
+        client = await self.spaceport()
+        if client is None:
+            return None, "Spaceport isn't connected, so this only shows hubs with an owner."
+        try:
+            orgs = await client.orgs()
+        except hostlib.SpaceportError as e:
+            return None, f"{e.text} This only shows hubs with an owner."
+        if orgs is None:
+            return None, "This only shows hubs with an owner. Update Spaceport to 0.10.0 to see the others."
+        return orgs, None
 
     @starglance_hosting.command(name="hub")
     @checks.admin_or_permissions(manage_guild=True)
@@ -3693,6 +3731,15 @@ class TermsView(ui.ExpiringCard):
         button.callback = run
         return button
 
+    async def _close(self, interaction: discord.Interaction):
+        """Take the menu away (everything's saved already)."""
+        self.stop()
+        await interaction.response.defer()
+        try:
+            await interaction.message.delete()
+        except discord.HTTPException:
+            pass
+
     async def _show(self, interaction: discord.Interaction, picked: Optional[int], removing: bool = False):
         self.picked, self.removing, self.note = picked, removing, None
         await self.load()
@@ -3754,7 +3801,8 @@ class TermsView(ui.ExpiringCard):
         full = len(items) >= hostlib.TERMS_COUNT_MAX
         return ui.card(self.note, *blocks, ui.SEPARATOR, [pick] if pick else None,
                        [self._button("Add a term", add, style=discord.ButtonStyle.primary, disabled=full),
-                        self._button("Edit the intro", intro), self._button("Preview", preview)],
+                        self._button("Edit the intro", intro), self._button("Preview", preview),
+                        self._button("Close", self._close)],
                        title=f"{TOPIC} Hosting terms", color=ui.BRAND, footer="Changes are live as soon as you save them")
 
     def _one(self, n: int) -> discord.ui.Container:

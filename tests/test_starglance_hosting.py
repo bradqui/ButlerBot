@@ -160,7 +160,7 @@ async def main():
     card = staff.messages[req["card"]["message"]]
     text = card_text(card)
     check("### 🛰️ Hosting request: Bravo Squadron" in text and "**bravo.example.org**\n-# About 20 members · [RSI page]"
-          in text and f"**Asked by <@{alex.id}>**" in text and card_color(card) == ui.ATTENTION
+          in text and f"**Asked by Alex (@Alex)**\n-# <@{alex.id}>" in text and card_color(card) == ui.ATTENTION
           and [b.label for b in card_buttons(card)] == ["Approve", "Ask a question", "Deny"], text)
     ping = staff.messages[req["ping"]]
     check(ping.content.startswith("🛰️ <@&77> New hosting request: **Bravo Squadron**") and
@@ -292,6 +292,20 @@ async def main():
     await sg2._provisioning[(guild.id, "0000beef")]
     check((await sg.config.guild(guild).host_requests())["0000beef"]["state"] == "approved"
           and ("echo", "Echo", "Discord: Alex") in fake.created, "a hub being made when the bot restarted is finished")
+
+    # ================= names on the staff side =================
+    blocks = "\n".join(host.request_blocks({"slug": "x", "user": 5, "who": "Alex (@alex99)"}, "example.org", None))
+    check("**Asked by Alex (@alex99)**\n-# <@5>" in blocks, "named even when the member isn't known")
+    blocks = "\n".join(host.request_blocks({"slug": "x", "user": 5}, "example.org", None))
+    check("**Asked by <@5>**" in blocks, "a request from before names were kept")
+    old = {"id": "0000aaaa", "user": alex.id, "name": "Old", "slug": "old", "state": "pending"}
+    check("**Asked by Alex (@Alex)**" in card_text(await sg.request_view(guild, old)), "filled in from the server")
+
+    # ================= the AI knows these are its own settings =================
+    lines = "\n".join(await sg.guide_prompt_lines(guild))
+    check("look up your `starglance hosting` commands" in lines and "replaces the whole text" in lines, lines)
+    other = FakeGuild(guild.id + 1)
+    check("hosting requests" not in "\n".join(await sg.guide_prompt_lines(other)), "only where hosting is set up")
 
     # ================= settings =================
     text = card_text(await sg.hosting_view(guild))

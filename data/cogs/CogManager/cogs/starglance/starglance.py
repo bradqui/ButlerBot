@@ -393,6 +393,12 @@ def build_docs(files: Dict[str, str]) -> Dict[str, Page]:
     return pages
 
 
+def person_name(user) -> str:
+    """"Alex (@alex99)", ready for card text: staff cards name people this way, beside the mention."""
+    esc = discord.utils.escape_markdown
+    return f"{esc(user.display_name)} (@{esc(user.name)})"
+
+
 def words(text: str) -> List[str]:
     return [w for w in re.findall(r"[a-z0-9][a-z0-9_.\-]*[a-z0-9]|[a-z0-9]", text.lower()) if w not in STOPWORDS]
 
@@ -963,6 +969,15 @@ class Starglance(commands.Cog):
                 "when people want to sign up (signing up happens there).",
                 "- Never share invite links; staff hand those out.",
             ]
+        if (await self.config.guild(guild).hosting()).get("desk"):
+            hub_lines += [
+                "- This server also takes hosting requests (orgs asking for a hosted hub). The hosting terms, the "
+                "front desk, who's pinged and the waiting requests are your own settings here, not Starglance's docs "
+                "or code: for those, look up your `starglance hosting` commands with bot_commands, and don't send "
+                "one as a Starglance issue unless they ask for an issue. Setting the terms replaces the whole text, so never run it with just a "
+                "new clause: say to show the current terms first, then send them back in full with the change (a "
+                ".txt file works).",
+            ]
         if not self.ai_on(guild):
             return ["", "Starglance:", *hub_lines] if hub_lines else []
         releases = self.releases()
@@ -980,7 +995,9 @@ class Starglance(commands.Cog):
             "companion app: a Windows app reads the game's telemetry and shows a cockpit dashboard, and an org's "
             "hub shows its fleet, ops and wings. People here ask how to use it and for help when it misbehaves.",
             f"- Source versions you can read: {versions}.",
-            "- For anything about Starglance, look it up in the same turn and answer only from what the lookups "
+            "- Questions about your own commands and settings, `starglance` ones included, are about you, not the "
+            "app: answer those from bot_commands.",
+            "- For anything about the Starglance app or hub, look it up in the same turn and answer only from what the lookups "
             "return, never from memory. Start with starglance_docs: pick pages from the map below, and search for "
             "any error message, setting or symptom they mention.",
             "- When the docs don't settle it, or it might be a bug, read the code with starglance_code: search for "
@@ -1764,7 +1781,8 @@ class Starglance(commands.Cog):
         source = None
         if channel is not None and getattr(channel, "guild", None) is not None:
             source = {"channel": channel.id}
-        draft = {"id": did, "user": asker.id, "at": hublib.now_ms(), "state": "pending", "report": report,
+        draft = {"id": did, "user": asker.id, "who": person_name(asker), "at": hublib.now_ms(),
+                 "state": "pending", "report": report,
                  "source": source, "similar": await self._similar_issues(report["title"]), "by": None}
         try:
             card = await ui.send_card(review, await self.issue_view(guild, draft))
@@ -1965,6 +1983,8 @@ class Starglance(commands.Cog):
     async def request_view(self, guild: discord.Guild, req: dict) -> ui.CardView:
         member = guild.get_member(req["user"])
         joined = getattr(member, "joined_at", None)
+        if not req.get("who") and member is not None:   # asked before names were kept
+            req = {**req, "who": person_name(member)}
         blocks = hostlib.request_blocks(req, await self._domain(guild), member, joined)
         state, rid, gid = req.get("state"), req["id"], guild.id
         buttons = {"pending": [HostButton("approve", gid, rid), HostButton("ask", gid, rid),
@@ -2134,7 +2154,7 @@ class Starglance(commands.Cog):
         earlier = sum(1 for r in (await self.config.guild(guild).host_requests()).values()
                       if r["user"] == interaction.user.id)
         rid = os.urandom(4).hex()
-        req = {"id": rid, "user": interaction.user.id, "name": name, "slug": slug, "size": size, "rsi": rsi,
+        req = {"id": rid, "user": interaction.user.id, "who": person_name(interaction.user), "name": name, "slug": slug, "size": size, "rsi": rsi,
                "at": hublib.now_ms(), "state": "pending", "earlier": earlier, "qa": [], "by": None}
         try:
             card = await ui.send_card(staff, await self.request_view(guild, req))
@@ -2617,7 +2637,7 @@ class Starglance(commands.Cog):
         reqs = sorted((r for r in (await self.config.guild(ctx.guild).host_requests()).values()
                        if r.get("state") in hostlib.OPEN_STATES), key=lambda r: r.get("at") or 0)
         rows = [ui.row(f"[**{discord.utils.escape_markdown(r['name'])}**]({self._card_link(ctx.guild, r)})",
-                       f"{r['slug']}.{domain} · <@{r['user']}> · asked <t:{(r.get('at') or 0) // 1000}:R>"
+                       f"{r['slug']}.{domain} · {(r['who'] + ' · ') if r.get('who') else ''}<@{r['user']}> · asked <t:{(r.get('at') or 0) // 1000}:R>"
                        + (" · failed" if r.get("state") == "failed" else ""))
                 for r in reqs]
         await ui.Board(f"{TOPIC} Hosting requests", rows, color=ui.BRAND, empty="Nothing's waiting.",

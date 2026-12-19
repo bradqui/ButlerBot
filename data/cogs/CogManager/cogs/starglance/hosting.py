@@ -122,7 +122,9 @@ def request_blocks(req: dict, domain: str, member, joined_at=None) -> List[str]:
     detail = [f"{req['size']} members" if req.get("size") else "", f"[RSI page](<{req['rsi']}>)" if req.get("rsi") else
               "No RSI page given"]
     blocks = [f"**{address}**\n-# " + " · ".join(p for p in detail if p)]
-    about = []
+    # The name as text too: a mention shows as @unknown-user until the reader's Discord has loaded that member.
+    asker = f"<@{req['user']}>"
+    about = [asker] if req.get("who") else []
     created = getattr(member, "created_at", None)
     if created is not None:
         about.append(f"account made <t:{int(created.timestamp())}:R>")
@@ -130,7 +132,7 @@ def request_blocks(req: dict, domain: str, member, joined_at=None) -> List[str]:
         about.append(f"joined the server <t:{int(joined_at.timestamp())}:R>")
     if req.get("earlier"):
         about.append(f"{req['earlier']} earlier {'request' if req['earlier'] == 1 else 'requests'}")
-    blocks.append(f"**Asked by <@{req['user']}>**" + (f"\n-# {' · '.join(about)}" if about else ""))
+    blocks.append(f"**Asked by {req.get('who') or asker}**" + (f"\n-# {' · '.join(about)}" if about else ""))
     for qa in (req.get("qa") or [])[-4:]:
         answer = qa.get("a")
         blocks.append(f"**Q: {clean_line(qa['q'], 300)}**\n-# "

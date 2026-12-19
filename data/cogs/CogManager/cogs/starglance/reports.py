@@ -121,7 +121,9 @@ def draft_blocks(draft: dict, source_link: Optional[str]) -> List[str]:
         blocks.append(f"**Log**\n```\n{_short(r['logs'], 700)}\n```")
     if r.get("evidence"):
         blocks.append(f"**What the AI found**\n-# {_short(' '.join(r['evidence'].split()), 600)}")
-    who = f"**From <@{draft['user']}>**"
+    # The name as text too: a mention shows as @unknown-user until the reader's Discord has loaded that member.
+    mention = f"<@{draft['user']}>"
+    who = f"**From {draft['who']}** ({mention})" if draft.get("who") else f"**From {mention}**"
     blocks.append(who + (f"\n-# [The conversation](<{source_link}>)" if source_link else ""))
     similar = draft.get("similar") or []
     if similar:

@@ -134,7 +134,7 @@ async def main():
     text = card_text(card)
     check("### 🛰️ Bug report: Cockpit stays on Waiting for Star Citizen after the patch" in text
           and "**The app or cockpit view (on my PC)**\n-# Version 1.4.0 · LIVE 4.2" in text
-          and "[hub address removed]" in text and "ftk_" not in text and f"**From <@{alex.id}>**" in text
+          and "[hub address removed]" in text and "ftk_" not in text and f"**From Alex (@Alex)** (<@{alex.id}>)" in text
           and f"[The conversation](<https://discord.com/channels/{guild.id}/701>)" in text
           and "[#42](<https://github.com/bradqui/starglance/issues/42>) Cockpit stuck waiting (open)" in text
           and card_color(card) == ui.ATTENTION and [b.label for b in card_buttons(card)] == ["File it", "Edit", "Reject"],

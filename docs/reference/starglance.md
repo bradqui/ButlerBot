@@ -93,7 +93,8 @@ Hosting requests: orgs ask for a Starglance hub, staff approve, and Spaceport cr
 
 **Who:** admins, or anyone with the manage guild permission
 
-One hosted hub, by its address, name or owner: message the owner, change them, or turn the hub off or on.
+One hosted hub, by its address, name or owner: message the owner, change them, or turn the hub off or on. One
+that was removed on Spaceport can be removed from the list.
 
 <a id="starglance-hosting-hubs"></a>
 ### !starglance hosting hubs

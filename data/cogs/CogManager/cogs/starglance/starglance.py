@@ -667,7 +667,8 @@ class HubButton(discord.ui.DynamicItem[discord.ui.Button],
     """A hosted hub's buttons: staff's on its card, and the owner's Reply (in DMs: so the guild is in the ID)."""
     LOOKS = {"message": ("Message owner", None), "owner": ("Change owner", None), "off": ("Turn off", None),
              "offnow": ("Turn off now", None), "keep": ("Keep it on", None),
-             "on": ("Turn on", discord.ButtonStyle.primary), "reply": ("Reply", discord.ButtonStyle.primary)}
+             "on": ("Turn on", discord.ButtonStyle.primary),
+             "forget": ("Remove from list", discord.ButtonStyle.primary), "reply": ("Reply", discord.ButtonStyle.primary)}
 
     def __init__(self, action: str, gid: int, slug: str):
         label, style = self.LOOKS.get(action, (action, None))
@@ -2251,6 +2252,8 @@ class Starglance(commands.Cog):
                 if e.status != 404:
                     raise
                 status = None
+                if hostlib.org_gone(e):   # an earlier hub here was removed: its owner has nothing to do with this one
+                    await self._forget_hub(guild, req["slug"])
             if status is None:
                 user = guild.get_member(req["user"])
                 note = f"Discord: {user.display_name if user else req['user']}"
@@ -2479,16 +2482,19 @@ class Starglance(commands.Cog):
         blocks = hostlib.hub_blocks(hub, slug, await self._domain(guild), present, busy)
         on = hub.get("state") != "off"
         actions = ["message"] if present else []
-        if not hub.get("hand"):
+        if hub.get("missing"):
+            actions.insert(0, "forget")
+        elif not hub.get("hand"):
             if not on:
                 actions.append("on")
             elif hub.get("left") and hub.get("off_at"):
                 actions += ["keep", "offnow"]
             else:
                 actions.append("off")
-        actions.append("owner")
+        if not hub.get("missing"):
+            actions.append("owner")
         buttons = [] if busy else [HubButton(a, guild.id, slug) for a in actions]
-        color = ui.MUTED if not on else ui.ATTENTION if hub.get("left") or hub.get("error") else ui.BRAND
+        color = ui.MUTED if not on or hub.get("missing") else ui.ATTENTION if hub.get("left") or hub.get("error") else ui.BRAND
         return ui.CardView(ui.card(*blocks, ui.SEPARATOR if buttons else None, buttons or None,
                                    title=f"{TOPIC} Hosted hub: {ui.truncate(hub.get('name') or slug, 80)}",
                                    color=color, footer="Staff only"))
@@ -2496,9 +2502,21 @@ class Starglance(commands.Cog):
     async def _redraw_hub(self, guild: discord.Guild, slug: str, message=None):
         """Redraw the card someone used, and the one posted when the owner left."""
         hub = await self._hub(guild, slug)
-        if hub is None:
-            return
-        view = await self.hub_view(guild, slug, hub)
+        if hub is not None:
+            await self._edit_hub_cards(guild, slug, hub, await self.hub_view(guild, slug, hub), message)
+
+    async def _forget_hub(self, guild: discord.Guild, slug: str, message=None) -> Optional[dict]:
+        """Take a hub off the list. Returns what was known about it, or None if it wasn't on it."""
+        async with self.config.guild(guild).hosted() as hubs:
+            hub = hubs.pop(slug, None)
+        if hub is not None:
+            view = ui.CardView(ui.card(f"**{slug}.{await self._domain(guild)}**\n-# Removed from the list of hosted hubs",
+                                       title=f"{TOPIC} Hosted hub: {ui.truncate(hub.get('name') or slug, 80)}",
+                                       color=ui.MUTED, footer="Staff only"))
+            await self._edit_hub_cards(guild, slug, hub, view, message)
+        return hub
+
+    async def _edit_hub_cards(self, guild: discord.Guild, slug: str, hub: dict, view: ui.CardView, message=None):
         card = hub.get("card") or {}
         channel = guild.get_channel_or_thread(card.get("channel") or 0)
         targets = [message] if message is not None else []
@@ -2575,18 +2593,21 @@ class Starglance(commands.Cog):
         if key in self._hub_busy:
             return "Something's being done to it already."
         self._hub_busy[key] = "Turning it on…" if on else "Turning it off…"
-        error = None
+        error, gone = None, False
         try:
             await self._redraw_hub(guild, slug, message)
             await self._spaceport_switch(slug, "resume" if on else "pause", reason or "")
         except hostlib.SpaceportError as e:
-            error = e.text
+            gone = hostlib.org_gone(e)
+            error = "It isn't on Spaceport any more." if gone else e.text
         except Exception:
             log.exception("Turning hub %s %s failed", slug, "on" if on else "off")
             error = "Something went wrong on my side (it's in the bot's log)."
         finally:
             del self._hub_busy[key]
-        if error:
+        if gone:
+            await self._update_hub(guild, slug, missing=True, error=None, off_at=None)
+        elif error:
             await self._update_hub(guild, slug, error=error)
         elif on:
             await self._update_hub(guild, slug, state="on", error=None, reason=None, off_since=None, by_leaving=False)
@@ -2613,11 +2634,13 @@ class Starglance(commands.Cog):
         if hub is None or hub.get("left"):
             return
         hours, now = await self.leave_hours(guild), hublib.now_ms()
-        due = hours is not None and hub.get("state") != "off" and not hub.get("hand")
+        due = hours is not None and hub.get("state") != "off" and not hub.get("hand") and not hub.get("missing")
         hub = await self._update_hub(guild, slug, left=now, off_at=now + hours * 3_600_000 if due else None)
         who = hub.get("who") or f"<@{hub['user']}>"
         name = discord.utils.escape_markdown(hub.get("name") or slug)
-        if hub.get("state") == "off":
+        if hub.get("missing"):
+            what = "It isn't on Spaceport any more."
+        elif hub.get("state") == "off":
             what = "It's off already."
         elif not due:
             what = "It stays on."
@@ -2649,6 +2672,9 @@ class Starglance(commands.Cog):
         if error is None:
             return await self._post_hub(guild, slug, f"The hub **{name}** is off now: its owner left the server. "
                                                      "Its data is kept.")
+        if hub.get("missing"):   # nothing to turn off, so no trying again
+            return await self._post_hub(guild, slug, f"The hub **{name}** isn't on Spaceport any more, so there's "
+                                                     "nothing to turn off.")
         await self._update_hub(guild, slug, off_at=hublib.now_ms() + SWITCH_RETRY_HOURS * 3_600_000)
         if error != failed_before:
             await self._post_hub(guild, slug, f"I couldn't turn off the hub **{name}**: {error}")
@@ -2661,7 +2687,7 @@ class Starglance(commands.Cog):
         hub = await self._update_hub(guild, slug, left=None, off_at=None, error=None)
         if hub is None:
             return None
-        if hub.get("state") == "off" and hub.get("by_leaving"):
+        if hub.get("state") == "off" and hub.get("by_leaving") and not hub.get("missing"):
             return await self.switch_hub(guild, slug, True, message=message)
         await self._redraw_hub(guild, slug, message)
         return None
@@ -2670,7 +2696,7 @@ class Starglance(commands.Cog):
         hub = await self._hub(guild, slug)
         if hub is None or not hub.get("left"):
             return
-        was_off = hub.get("state") == "off" and hub.get("by_leaving")
+        was_off = hub.get("state") == "off" and hub.get("by_leaving") and not hub.get("missing")
         error = await self._owner_settled(guild, slug)
         name = discord.utils.escape_markdown(hub.get("name") or slug)
         who = hub.get("who") or f"<@{hub['user']}>"
@@ -2678,7 +2704,8 @@ class Starglance(commands.Cog):
             return await self._post_hub(guild, slug, f"{who} is back, but I couldn't turn the hub **{name}** on again: "
                                                      f"{error}")
         await self._post_hub(guild, slug, f"{who} is back in the server. Their hub **{name}** "
-                                          + ("is on again." if was_off else "stays as it was."))
+                                          + ("is on again." if was_off else "isn't on Spaceport any more."
+                                             if hub.get("missing") else "stays as it was."))
         if was_off:
             await self._tell_owner(guild, slug, f"{TOPIC} Welcome back. Your Starglance hub **{name}** is on again: "
                                                 f"https://{slug}.{await self._domain(guild)}", reply=False)
@@ -2793,10 +2820,42 @@ class Starglance(commands.Cog):
                 required=False))
         if action == "on":
             return await self.staff_switch(interaction, guild, slug, True)
+        if action == "forget":
+            return await self.forget_gone_hub(interaction, guild, slug)
         if action == "keep":
             await interaction.response.defer()
             await self._update_hub(guild, slug, off_at=None, error=None)
             await self._redraw_hub(guild, slug, interaction.message)
+
+    async def forget_gone_hub(self, interaction: discord.Interaction, guild: discord.Guild, slug: str):
+        """Remove from list: only for a hub that's really gone, so one that's running never loses its owner this way."""
+        await interaction.response.defer(ephemeral=True)
+        gone, error = await self._gone(slug)
+        if gone is None:
+            return await interaction.followup.send(ui.line(ui.FAIL, f"I couldn't check it's gone: {error}",
+                                                           hint="Nothing was removed."), ephemeral=True)
+        if not gone:
+            await self._update_hub(guild, slug, missing=False)
+            await self._redraw_hub(guild, slug, interaction.message)
+            return await interaction.followup.send(ui.line(ui.WARN, "It's on Spaceport again, so it stays on the list."),
+                                                   ephemeral=True)
+        hub = await self._forget_hub(guild, slug, interaction.message)
+        name = discord.utils.escape_markdown((hub or {}).get("name") or slug)
+        await interaction.followup.send(ui.line(ui.DONE, f"Removed **{name}** from the list."), ephemeral=True)
+
+    async def _gone(self, slug: str) -> Tuple[Optional[bool], Optional[str]]:
+        """(is this hub gone from Spaceport, None), or (None, why that can't be told)."""
+        client = await self.spaceport()
+        if client is None:
+            return None, "Spaceport isn't connected."
+        try:
+            await client.status(slug)
+        except hostlib.SpaceportError as e:
+            if hostlib.org_gone(e):
+                return True, None
+            if e.status != 403:   # 403: it's there, added by hand
+                return None, e.text
+        return False, None
 
     async def staff_switch(self, interaction: discord.Interaction, guild: discord.Guild, slug: str, on: bool,
                            reason: str = "", by_leaving: bool = False):
@@ -2878,15 +2937,19 @@ class Starglance(commands.Cog):
                        hint="That's who I contact. Who can manage the hub itself is set on the hub.")
 
     async def _sync_hub(self, guild: discord.Guild, slug: str):
-        """Someone may have paused or resumed it on the Spaceport page: say what's true."""
+        """Someone may have paused, resumed or removed it on the Spaceport page: say what's true."""
         client = await self.spaceport()
         if client is None or (guild.id, slug) in self._hub_busy:
             return
         try:
             state = (await client.status(slug)).get("state")
-        except hostlib.SpaceportError:
+        except hostlib.SpaceportError as e:
+            if hostlib.org_gone(e):
+                await self._update_hub(guild, slug, missing=True, error=None, off_at=None)
+            elif e.status == 403:
+                await self._update_hub(guild, slug, missing=False)
             return
-        hub = await self._hub(guild, slug)
+        hub = await self._update_hub(guild, slug, missing=False)
         paused = state == "paused"
         if hub is not None and state in ("paused", "ready", "starting") and paused != (hub.get("state") == "off"):
             await self._update_hub(guild, slug, state="off" if paused else "on", error=None, by_leaving=False,
@@ -3251,7 +3314,7 @@ class Starglance(commands.Cog):
         there = {o["slug"]: o for o in orgs or []}
         names = {slug: (there.get(slug) or {}).get("name") or (hubs.get(slug) or {}).get("name") or slug
                  for slug in {*hubs, *there}}
-        rows, unowned = [], 0
+        rows, unowned, gone = [], 0, 0
         for slug in sorted(names, key=lambda k: names[k].lower()):
             hub, org = hubs.get(slug), there.get(slug)
             off = org["state"] == "paused" if org else (hub or {}).get("state") == "off"
@@ -3266,6 +3329,7 @@ class Starglance(commands.Cog):
             elif org and org["state"] not in ("healthy", "starting"):
                 parts.append(f"⚠️ {org['state']}")
             if hub and orgs is not None and org is None:
+                gone += 1
                 parts.append("not on Spaceport any more")
             elif hub and not off and hub.get("left"):
                 parts.append(f"owner left, turns off <t:{hub['off_at'] // 1000}:R>" if hub.get("off_at")
@@ -3274,7 +3338,8 @@ class Starglance(commands.Cog):
         prefix = (await self.bot.get_valid_prefixes(ctx.guild))[0]
         header = ui.line(ui.WARN, problem) if problem else (
             f"{ui.plural(len(rows), 'hub')}, {unowned} without an owner" if unowned else None)
-        footer = (f"`{prefix}starglance hosting link <address> @member` sets an owner" if unowned
+        footer = (f"`{prefix}starglance hosting hub <address>` can remove one that's gone" if gone
+                  else f"`{prefix}starglance hosting link <address> @member` sets an owner" if unowned
                   else f"`{prefix}starglance hosting hub <address>` opens one") + " · Staff only"
         await ui.Board(f"{TOPIC} Hosted hubs", rows, color=ui.BRAND, empty="No hubs yet.", header=header,
                        footer=footer).send(ctx)
@@ -3295,7 +3360,10 @@ class Starglance(commands.Cog):
     @starglance_hosting.command(name="hub")
     @checks.admin_or_permissions(manage_guild=True)
     async def hosting_hub(self, ctx: commands.Context, *, which: str):
-        """One hosted hub, by its address, name or owner: message the owner, change them, or turn the hub off or on."""
+        """
+        One hosted hub, by its address, name or owner: message the owner, change them, or turn the hub off or on. One
+        that was removed on Spaceport can be removed from the list.
+        """
         slug, problem = await self._find_hub(ctx.guild, which)
         if problem:
             return await ctx.send(problem, allowed_mentions=ui.NO_PINGS)
@@ -3336,8 +3404,7 @@ class Starglance(commands.Cog):
     async def hosting_unlink(self, ctx: commands.Context, address: str):
         """Stop keeping track of a hub, for one that was removed on Spaceport. The hub itself isn't touched."""
         slug = hostlib.normalize_slug(address)
-        async with self.config.guild(ctx.guild).hosted() as hubs:
-            gone = hubs.pop(slug, None)
+        gone = await self._forget_hub(ctx.guild, slug)
         if gone is None:
             return await ctx.send(ui.line(ui.ASK, f"I don't keep track of a hub at `{slug}`."))
         await ctx.send(ui.line(ui.DONE, f"I don't keep track of **{discord.utils.escape_markdown(gone.get('name') or slug)}** "

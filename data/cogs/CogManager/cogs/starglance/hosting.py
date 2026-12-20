@@ -172,6 +172,11 @@ class SpaceportError(Exception):
         self.status, self.text = status, text
 
 
+def org_gone(error: SpaceportError) -> bool:
+    """Does Spaceport say it has no such org? Its other 404s mean provisioning is off, or it's an older version."""
+    return error.status == 404 and error.text == "No such org."
+
+
 class SpaceportClient:
     def __init__(self, url: str, key: str):
         self.url, self.key = (url or DEFAULT_SPACEPORT_URL).rstrip("/"), key
@@ -303,7 +308,9 @@ def hub_blocks(hub: dict, slug: str, domain: str, present: bool, busy: Optional[
     """A hosted hub's card: where it is, whether it's on, who's responsible, and what happens if they left."""
     at = lambda ms, style="R": f"<t:{int(ms) // 1000}:{style}>"  # noqa: E731
     on = hub.get("state") != "off"
-    if on:
+    if hub.get("missing"):
+        detail = "Not on Spaceport any more"
+    elif on:
         detail = "On"
     else:
         detail = "Off" + (f" since {at(hub['off_since'], 'f')}" if hub.get("off_since") else "")
@@ -315,6 +322,8 @@ def hub_blocks(hub: dict, slug: str, domain: str, present: bool, busy: Optional[
     blocks.append(f"**Owner: {hub.get('who') or hub['user']}**\n-# <@{hub['user']}> · {where}")
     if busy:
         blocks.append(f"⏳ **{busy}**")
+    elif hub.get("missing"):
+        return blocks   # nothing to turn off or on
     elif hub.get("error"):
         again = f" Trying again {at(hub['off_at'])}." if hub.get("off_at") else ""
         blocks.append(f"❌ **That didn't work**\n-# {clean_line(hub['error'], 300)}{again}")

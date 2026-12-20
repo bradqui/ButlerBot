@@ -279,7 +279,10 @@ async def main():
           in text and "**Test Wing**\n-# test.starglance.app · no owner yet\n" in text
           and "**Zeta**\n-# zeta.starglance.app · no owner yet · ⚠️ unhealthy" in text
           and "**handmade**\n-# handmade.starglance.app · Kim (@Kim) · <@3> · not on Spaceport any more" in text
-          and "`!starglance hosting link <address> @member` sets an owner" in text, text)
+          and "`!starglance hosting hub <address>` can remove one that's gone" in text, text)
+    fake.listed.append({"slug": "handmade", "name": "Handmade", "url": "", "state": "healthy", "mine": False})
+    await sg.hosting_hubs.callback(sg, ctx)
+    check("`!starglance hosting link <address> @member` sets an owner" in card_text(staff.sent[-1]), "none gone")
     await sg.hosting_hub.callback(sg, ctx, which="Test Wing")
     check(staff.sent[-1].content == "❓ **Test Wing** has no owner yet.\n-# Set one first: "
                                     "`!starglance hosting link test @member`", staff.sent[-1].content)
@@ -460,6 +463,84 @@ async def main():
           in text and "**Hosted hubs** · 2" in text, text)
     await sg.hosting_leaving.callback(sg, ctx, when="whenever")
     check(staff.sent[-1].content.startswith("❓ Give a time"), staff.sent[-1].content)
+
+    # ================= removed on Spaceport =================
+    sue = guild.add(5, "Sue")
+    await sg.hosting_leaving.callback(sg, ctx, when="24h")
+
+    async def labels(slug="echo"):
+        await sg.hosting_hub.callback(sg, ctx, which=slug)
+        return [b.label for b in card_buttons(staff.sent[-1])]
+    await sg.hosting_link.callback(sg, ctx, "echo", sue)
+    check(await labels() == ["Message owner", "Turn off", "Change owner"], "there")
+    old_card = staff.sent[-1]
+    real_status = fake.status
+
+    async def provisioning_off(slug):
+        raise host.SpaceportError(404, "Not found.")
+    fake.status = provisioning_off
+    check(await labels() == ["Message owner", "Turn off", "Change owner"], "provisioning being off isn't a removed hub")
+    fake.status = real_status
+    del fake.states["echo"]
+    check(await labels() == ["Remove from list", "Message owner"], str(await labels()))
+    card = staff.sent[-1]
+    check("**echo.starglance.app**\n-# Not on Spaceport any more" in card_text(card) and card_color(card) == ui.MUTED,
+          card_text(card))
+    i = act(card, kim)
+    await sg.on_hub_button(i, "forget", guild.id, "echo")
+    check(i.response.calls[-1][1].startswith("🔒") and await hub("echo"), "only hosting staff")
+    fake.status = provisioning_off
+    i = act(card)
+    await sg.on_hub_button(i, "forget", guild.id, "echo")
+    check(i.followup.calls[-1][0].startswith("❌ I couldn't check it's gone: Not found.") and await hub("echo"),
+          i.followup.calls[-1][0])
+    fake.status = real_status
+    fake.states["echo"] = "ready"
+    i = act(card)
+    await sg.on_hub_button(i, "forget", guild.id, "echo")
+    check("It's on Spaceport again" in i.followup.calls[-1][0] and await hub("echo")
+          and "Turn off" in [b.label for b in card_buttons(card)], "back again: it stays")
+    del fake.states["echo"]
+    await sg._sync_hub(guild, "echo")
+    i = act(card)
+    await sg.on_hub_button(i, "forget", guild.id, "echo")
+    check(i.followup.calls[-1][0] == "✅ Removed **Echo Org** from the list." and await hub("echo") is None
+          and not card_buttons(card) and "Removed from the list" in card_text(card), card_text(card))
+    i = act(old_card)
+    await sg.on_hub_button(i, "off", guild.id, "echo")
+    check(i.response.calls[-1][1].startswith("❓ I don't keep track of that hub any more."), "an older card")
+
+    # its owner leaves, and turning it off finds out it's gone: said once, not tried again
+    fake.states["echo"] = "ready"
+    await sg.hosting_link.callback(sg, ctx, "echo", sue)
+    switch = fake.switch
+
+    async def no_such(slug, what, note):
+        raise host.SpaceportError(404, "No such org.")
+    fake.switch = no_such
+    del fake.states["echo"]
+    await leave_and_expire("echo", sue)
+    h = await hub("echo")
+    card = staff.messages[h["card"]["message"]]
+    check(h["missing"] and h["off_at"] is None and "isn't on Spaceport any more, so there's nothing to turn off."
+          in staff.sent[-1].content and [b.label for b in card_buttons(card)] == ["Remove from list"],
+          staff.sent[-1].content)
+    sent = len(staff.sent)
+    await sg._check_hub(guild, "echo")
+    check(len(staff.sent) == sent, "not again")
+    fake.switch = switch
+
+    # a new hub approved at that address belongs to whoever asked for it
+    async def create(slug, name, note):
+        fake.states[slug] = "ready"
+    fake.create = create
+    async with conf.host_requests() as reqs:
+        reqs["0000cccc"] = {"id": "0000cccc", "user": kim.id, "name": "Echo Two", "slug": "echo", "state": "creating"}
+    guild.members.append(kim)
+    await sg._provision(guild.id, "0000cccc")
+    h = await hub("echo")
+    check(h["user"] == kim.id and h["name"] == "Echo Two" and not h.get("missing") and not h.get("left"), str(h))
+    check("Removed from the list" in card_text(card), "the old one's card says so")
 
     # a request still waiting is withdrawn
     lee = guild.add(4, "Lee")

@@ -475,9 +475,15 @@ class Board(ExpiringCard):
         menu.callback = self._jump(menu)
         return menu
 
+    def row_item(self, index: int, text: str) -> discord.ui.Item:
+        """One row (`index` counts from the first page). Override it to put a button beside the text (a Section)."""
+        return discord.ui.TextDisplay(text)
+
     def build(self) -> discord.ui.Container:
         many = len(self.pages) > 1
-        blocks = [discord.ui.TextDisplay(text) for text in self.pages[self.page]] if self.pages else [self.empty]
+        first = sum(len(page) for page in self.pages[:self.page])
+        blocks = [self.row_item(first + i, text) for i, text in enumerate(self.pages[self.page])] if self.pages \
+            else [self.empty]
         footer_parts = []
         if many:
             footer_parts.append(f"Page {self.page + 1} of {len(self.pages)}")

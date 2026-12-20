@@ -117,7 +117,7 @@ async def main():
     await sg.hosting_setup.callback(sg, ctx, desk, staff)
     card = desk.sent[-1]
     check(ui.is_card(card) and "### 🛰️ Host your org's Starglance hub" in card_text(card)
-          and [b.label for b in card_buttons(card)] == ["Request a hub", "Read the terms"]
+          and [b.label for b in card_buttons(card)] == ["Request a hub", "Read the terms", "My hub"]
           and card_buttons(card)[0].custom_id == f"sg:host:request:{guild.id}", card_text(card))
     check(staff.sent[-1].content.startswith(f"✅ The front desk is in <#600>; requests go to <#601>."), "set up")
     await sg.hosting_role.callback(sg, ctx, helpers)

@@ -8,7 +8,9 @@ full, domain), `POST /api/provision/orgs` {slug, name, note} (202; 409 while ano
 400 with a reason), `GET /api/provision/orgs/<slug>` (creating | failed + error | starting | ready | paused |
 switching, url, claimed, link while nobody has used it; 403 for an org made by hand), and from 0.9.0
 `POST /api/provision/orgs/<slug>/pause` and `/resume` {note} (202; 200 when it's that way already; 409; 403), and
-from 0.10.0 `GET /api/provision/orgs` (every org: slug, name, url, state, mine).
+from 0.10.0 `GET /api/provision/orgs` (every org: slug, name, url, state, mine). From 0.11.0 also `/restart`,
+`/update` (to the newest release on its channel, backed up first) and `/channel` {channel, by}, and orgs and statuses
+say `tag`, `channel`, `update` (a newer release, or None) and `last` {ok, error}: how the last action went.
 """
 
 import re
@@ -223,16 +225,19 @@ class SpaceportClient:
                 return None
             raise
 
-    async def switch(self, slug: str, what: str, note: str) -> dict:
-        """Ask for a `pause` or `resume`. It's done when status() stops saying `switching`."""
+    async def switch(self, slug: str, what: str, note: str, **more) -> dict:
+        """Ask for a `pause`, `resume`, `restart`, `update` or `channel`. It's done when status() stops saying
+        `switching`."""
         try:
-            return (await self._call("POST", f"/api/provision/orgs/{slug}/{what}", json={"note": note}))[1]
+            return (await self._call("POST", f"/api/provision/orgs/{slug}/{what}", json={"note": note, **more}))[1]
         except SpaceportError as e:
             if e.status == 404 and e.text == "Not found.":   # no such route
-                raise SpaceportError(501, "Spaceport needs version 0.9.0 to turn hubs off and on. Update it first.")
+                raise SpaceportError(501, "Spaceport needs version 0.9.0 to turn hubs off and on. Update it first."
+                                     if what in ("pause", "resume") else
+                                     "Spaceport needs version 0.11.0 for that. Update it first.")
             if e.status == 403:
-                raise SpaceportError(403, "It was added by hand on Spaceport, so I can't: use Pause and Resume on "
-                                          "the Spaceport page.")
+                raise SpaceportError(403, "It was added by hand on Spaceport, so I can't: let me manage it there "
+                                          "first (the hub's Settings).")
             raise
 
 
@@ -304,8 +309,38 @@ def parse_leave(text: str):
     return hours if hours <= 30 * 24 else False
 
 
-def hub_blocks(hub: dict, slug: str, domain: str, present: bool, busy: Optional[str] = None) -> List[str]:
-    """A hosted hub's card: where it is, whether it's on, who's responsible, and what happens if they left."""
+def version_name(tag: str) -> str:
+    """1.6.0b1 the way Starglance writes it: 1.6.0 beta 1."""
+    return re.sub(r"^(\d+\.\d+\.\d+)b(\d+)$", r"\1 beta \2", str(tag))
+
+
+def is_beta(tag: Optional[str]) -> bool:
+    return bool(re.match(r"^\d+\.\d+\.\d+b\d+$", str(tag or "")))
+
+
+def version_text(live: Optional[dict]) -> str:
+    """What a hub runs, from what Spaceport says about it ("" before Spaceport 0.11.0)."""
+    if not (live or {}).get("tag"):
+        return ""
+    channel = ("Beta channel" if live.get("channel") == "beta" else "going back to Stable" if is_beta(live["tag"])
+               else "Stable channel")
+    out = f" · {version_name(live['update'])} is out" if live.get("update") else ""
+    return f"Starglance {version_name(live['tag'])} · {channel}{out}"
+
+
+BY_HAND = "Added by hand on Spaceport: open its Settings there to let me manage it."
+
+
+def hub_blocks(hub: Optional[dict], slug: str, domain: str, present: bool, busy: Optional[str] = None,
+               live: Optional[dict] = None) -> List[str]:
+    """A hosted hub's card: where it is, whether it's on, what it runs (`live`, from Spaceport), who's responsible,
+    and what happens if they left. `hub` is None for one on Spaceport that nobody is responsible for (then no `live`
+    means it was added there by hand)."""
+    if hub is None:
+        detail = BY_HAND if live is None else " · ".join(
+            p for p in ("Off" if live.get("state") == "paused" else "On", version_text(live)) if p)
+        return [f"**{slug}.{domain}**\n-# {detail}", "**No owner yet**\n-# Set one so there's someone to reach"] + (
+            [f"⏳ **{busy}**"] if busy else [])
     at = lambda ms, style="R": f"<t:{int(ms) // 1000}:{style}>"  # noqa: E731
     on = hub.get("state") != "off"
     if hub.get("missing"):
@@ -316,6 +351,8 @@ def hub_blocks(hub: dict, slug: str, domain: str, present: bool, busy: Optional[
         detail = "Off" + (f" since {at(hub['off_since'], 'f')}" if hub.get("off_since") else "")
         if hub.get("reason"):
             detail += f" · {clean_line(hub['reason'], 300)}"
+    if version_text(live) and not hub.get("missing"):
+        detail += f" · {version_text(live)}"
     blocks = [f"**{slug}.{domain}**\n-# {detail}"]
     where = "in the server" if present else (f"left the server {at(hub['left'])}" if hub.get("left")
                                              else "not in the server")
@@ -332,5 +369,5 @@ def hub_blocks(hub: dict, slug: str, domain: str, present: bool, busy: Optional[
     elif on and hub.get("left"):
         blocks.append("**Staying on without its owner**\n-# Change the owner so there's someone to reach")
     if hub.get("hand"):
-        blocks.append("-# Added by hand on Spaceport: turn it off and on there.")
+        blocks.append(f"-# {BY_HAND}")
     return blocks

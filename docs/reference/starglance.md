@@ -64,9 +64,9 @@ Your org's upcoming and running Starglance ops, with links to sign up.
 
 `!starglance`
 
-**Who:** admins, or anyone with the manage guild permission · **Also:** `!sg`
+**Who:** everyone · **Also:** `!sg`
 
-Starglance help: what the AI knows about Starglance, and the help channels it answers in.
+Starglance: your own hosted hub (`!starglance myhub`), and for admins everything about Starglance here.
 
 <a id="starglance-ai"></a>
 ### !starglance ai
@@ -93,8 +93,8 @@ Hosting requests: orgs ask for a Starglance hub, staff approve, and Spaceport cr
 
 **Who:** admins, or anyone with the manage guild permission
 
-One hosted hub, by its address, name or owner: message the owner, change them, or turn the hub off or on. One
-that was removed on Spaceport can be removed from the list.
+One hosted hub, by its address, name or owner: message or change the owner, restart or update it, pick its
+release channel, or turn it off or on. One that was removed on Spaceport can be removed from the list.
 
 <a id="starglance-hosting-hubs"></a>
 ### !starglance hosting hubs
@@ -103,7 +103,8 @@ that was removed on Spaceport can be removed from the list.
 
 **Who:** admins, or anyone with the manage guild permission
 
-Every hub on Spaceport, also those added there by hand, and who's responsible for each.
+Every hub on Spaceport and who's responsible for it, each with a button: Manage, or Remove for one that's
+gone from Spaceport.
 
 <a id="starglance-hosting-leaving"></a>
 ### !starglance hosting leaving
@@ -236,11 +237,12 @@ Connect this server to your org's Starglance hub: op cards, reminders, `!fleet` 
 <a id="starglance-hub-alerts"></a>
 ### !starglance hub alerts
 
-`!starglance hub alerts [channel]`
+`!starglance hub alerts [channel] [when]`
 
 **Who:** admins, or anyone with the manage guild permission
 
-Where fleet alerts go: someone downed, or a ship lost (leave the channel out to turn them off).
+Where fleet alerts go (someone downed, or a ship lost), and when: `any` time, only while an op is running
+(`ops`), or only for the people in it (`crew`). Leave both out to turn alerts off.
 
 <a id="starglance-hub-connect"></a>
 ### !starglance hub connect
@@ -307,6 +309,15 @@ stop them). Staff file them as GitHub issues from there; the support role is pin
 
 How many issue reports one person can send to staff in 24 hours (0 for no limit). Support staff (the support
 role, mods and anyone with Manage Threads) are never limited.
+
+<a id="starglance-myhub"></a>
+### !starglance myhub
+
+`!starglance myhub`
+
+**Who:** everyone · **Also:** `!starglance myhubs`
+
+Your own hub hosted here, by DM: restart it, update it, or pick its release channel (Stable or Beta).
 
 <a id="starglance-support"></a>
 ### !starglance support

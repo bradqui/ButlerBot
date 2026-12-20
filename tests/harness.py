@@ -539,8 +539,13 @@ class FakeResponse:
 
 
 class FakeFollowup:
-    def __init__(self):
-        self.calls = []
+    def __init__(self, interaction=None):
+        self.i, self.calls = interaction, []
+
+    async def edit_message(self, message_id, **kw):
+        """How a private message a button is on gets edited."""
+        assert self.i is not None and self.i.message.id == message_id, "only the message the button is on"
+        return await self.i.message.edit(**kw)
 
     async def send(self, content=None, **kw):
         self.calls.append((content, kw))
@@ -552,7 +557,7 @@ class FakeInteraction(discord.Interaction):
         self._client, self._guild, self._user, self._channel = client, guild, user, channel
         self.message = message
         self._resp = FakeResponse(self)
-        self._follow = FakeFollowup()
+        self._follow = FakeFollowup(self)
         self.sent_message = None
 
     guild = property(lambda s: s._guild)

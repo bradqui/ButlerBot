@@ -279,10 +279,10 @@ async def main():
           in text and "**Test Wing**\n-# test.starglance.app · no owner yet\n" in text
           and "**Zeta**\n-# zeta.starglance.app · no owner yet · ⚠️ unhealthy" in text
           and "**handmade**\n-# handmade.starglance.app · Kim (@Kim) · <@3> · not on Spaceport any more" in text
-          and "`!starglance hosting hub <address>` can remove one that's gone" in text, text)
+          and [b.label for b in card_buttons(staff.sent[-1])] == ["Manage", "Remove", "Manage", "Manage", "Refresh"], text)
     fake.listed.append({"slug": "handmade", "name": "Handmade", "url": "", "state": "healthy", "mine": False})
     await sg.hosting_hubs.callback(sg, ctx)
-    check("`!starglance hosting link <address> @member` sets an owner" in card_text(staff.sent[-1]), "none gone")
+    check("Remove" not in [b.label for b in card_buttons(staff.sent[-1])], "none gone")
     await sg.hosting_hub.callback(sg, ctx, which="Test Wing")
     check(staff.sent[-1].content == "❓ **Test Wing** has no owner yet.\n-# Set one first: "
                                     "`!starglance hosting link test @member`", staff.sent[-1].content)

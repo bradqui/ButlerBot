@@ -229,6 +229,18 @@ async def main():
           card_text(view))
     await sg.hosting_link.callback(sg, ctx, "hand", kim)
     check((await hub("hand"))["hand"], "linked as one made by hand")
+    check("myhub" not in kim.dms[-1].content and "If this is a mistake, press Reply." in kim.dms[-1].content,
+          "nothing promised that can't be done yet")
+    check("Restart or update it with `!starglance myhub`." in alex.dms[-1].content, alex.dms[-1].content)
+    view = await sg.my_hubs(guild, kim)
+    check("The hosting staff haven't let me manage this one yet" in card_text(view) and labels(view) == ["Ask the staff"],
+          card_text(view))
+    async with conf.hosted() as hosted:
+        hosted["hand"]["user"] = brad.id
+    check("open its Settings there to let me manage it. Then open this again" in card_text(await sg.my_hubs(guild, brad)),
+          "an owner who's staff is told what to do")
+    async with conf.hosted() as hosted:
+        hosted["hand"]["user"] = kim.id
     view, _ = await sg.open_hub(guild, "hand")
     check(labels(view) == ["Message owner", "Change owner"], str(labels(view)))
     fake.hand.clear()
@@ -238,15 +250,23 @@ async def main():
     check(view is None and "isn't on Spaceport any more" in problem, str(problem))
 
     # ================= an owner's own hubs =================
-    async def run(who, command="starglance myhub"):
-        c = await bot.get_context(FakeMessage(chat, f"!{command}", author=who))
+    async def run(who, command="starglance myhub", where=chat):
+        c = await bot.get_context(FakeMessage(where, f"!{command}", author=who))
         check(c.command is not None and await c.command.can_run(c, check_all_parents=True)
               if hasattr(c.command, "requires") else c.command is not None, f"{command} is for everyone")
         ticks = []
         c.tick = lambda: ticks.append(1) or asyncio.sleep(0)
         await c.command.callback(sg, c)
         return c
+    group = sg_mod.Starglance.starglance
+    check(not group.checks, "nothing on the group that would also stop members or DMs at myhub")
+    check(all(c.checks for c in group.commands if c.name not in ("myhub", "refresh")), "the rest have their own")
     lee = guild.add(4, "Lee")
+    for command in ("starglance myhub", "starglance"):
+        await run(lee, command, lee.dm_channel)
+        check(lee.dms[-1].content.startswith("❓ You don't have a hub hosted here."), "by DM, without one")
+        await run(kim, command, kim.dm_channel)
+        check("Your hub: Handmade" in card_text(kim.dms[-1]) and "Restart" in labels(kim.dms[-1]), "by DM, theirs")
     await run(lee)
     check(chat.sent[-1].content.startswith("❓ You don't have a hub hosted here."), chat.sent[-1].content)
     await run(lee, "starglance")

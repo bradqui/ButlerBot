@@ -2686,9 +2686,15 @@ class Starglance(commands.Cog):
         elif note:
             blocks.append(note)
         elif not actions:
-            blocks.append(ui.hint("I can't reach the hosting server right now. Try again in a few minutes."
-                                  if there and live is None and not hub.get("hand") else
-                                  "The hosting staff look after this one: ask them for anything it needs."))
+            if there and hub.get("hand"):
+                why = (f"{hostlib.BY_HAND} Then open this again to restart or update it."
+                       if await self.is_hosting_staff(guild.get_member(hub["user"])) else
+                       "The hosting staff haven't let me manage this one yet, so I can't restart or update it. Ask them to.")
+            elif there and live is None:
+                why = "I can't reach the hosting server right now. Try again in a few minutes."
+            else:
+                why = "The hosting staff look after this one: ask them for anything it needs."
+            blocks.append(ui.hint(why))
         many = sum(h["user"] == hub["user"] for h in (await self.config.guild(guild).hosted()).values()) > 1
         buttons = [] if busy else [HubButton("my" + a, guild.id, slug)
                                    for a in [*actions, "ask"] + (["list"] if many else [])]
@@ -3177,11 +3183,12 @@ class Starglance(commands.Cog):
         name = discord.utils.escape_markdown(hub.get("name") or slug)
         stay = await self.leave_hours(guild) is not None and not hub.get("hand")
         prefix = (await self.bot.get_valid_prefixes(guild))[0]
+        manage = "" if hub.get("hand") else f"Restart or update it with `{prefix}starglance myhub`. "
         told = await self._tell_owner(
             guild, slug, f"{TOPIC} You're now the person we contact about the Starglance hub **{name}**: "
             f"https://{slug}.{await self._domain(guild)}\n" + ui.hint(
                 ("Please stay in the server: if you leave, the hub is turned off. " if stay else "")
-                + f"`{prefix}starglance myhub` in the server restarts or updates it. If this is a mistake, press Reply."))
+                + manage + "If this is a mistake, press Reply."))
         if error:
             return ui.line(ui.FAIL, f"{member.mention} is responsible for **{name}** now, but I couldn't turn it on "
                                     f"again: {error}")
@@ -3291,9 +3298,10 @@ class Starglance(commands.Cog):
                                    footer=f"`{prefix}help starglance` shows how to change these · Staff only"))
 
     @commands.group(name="starglance", aliases=["sg"], invoke_without_command=True)
-    @commands.guild_only()
-    async def starglance(self, ctx: commands.Context):
+    async def starglance(self, ctx: commands.Context):   # (no checks: Red applies a group's to its subcommands too)
         """Starglance: your own hosted hub (`[p]starglance myhub`), and for admins everything about Starglance here."""
+        if ctx.guild is None:   # in DMs: just their own hubs
+            return await self.send_my_hubs(ctx)
         perms = ctx.author.guild_permissions
         if (perms.manage_guild or perms.administrator or await self.bot.is_admin(ctx.author)
                 or await self.bot.is_owner(ctx.author)):
@@ -3306,12 +3314,20 @@ class Starglance(commands.Cog):
         await self.send_my_hubs(ctx)
 
     async def send_my_hubs(self, ctx: commands.Context):
+        if ctx.guild is None:   # asked by DM: the hubs they have in any server, while they're in it
+            guilds = [self.bot.get_guild(gid) for gid, data in (await self.config.all_guilds()).items()
+                      if any(h["user"] == ctx.author.id for h in (data.get("hosted") or {}).values())]
+            views = [await self.my_hubs(g, ctx.author) for g in guilds if g is not None and g.get_member(ctx.author.id)]
+            for view in filter(None, views):
+                await ui.send_card(ctx, view)
+            return None if any(views) else await ctx.send(self.NO_HUB)
         view = await self.my_hubs(ctx.guild, ctx.author)
         if view is None:
             return await ctx.send(self.NO_HUB)
         await ui.send_private(ctx, lambda in_dm: view)
 
     @starglance.command(name="ai")
+    @commands.guild_only()
     @checks.admin_or_permissions(manage_guild=True)
     async def starglance_ai(self, ctx: commands.Context, enabled: bool):
         """Turn the AI's Starglance knowledge (docs, code and GitHub issues) on or off in this server."""
@@ -3326,6 +3342,7 @@ class Starglance(commands.Cog):
         (self._on.add if enabled else self._on.discard)(guild.id)
 
     @starglance.group(name="support", invoke_without_command=True)
+    @commands.guild_only()
     @checks.admin_or_permissions(manage_guild=True)
     async def starglance_support(self, ctx: commands.Context):
         """Help channels: the AI answers every question asked in them."""
@@ -3373,6 +3390,7 @@ class Starglance(commands.Cog):
         return ui.line(ui.DONE, f"{channel.mention} is a help channel. {how}", hint=hint.strip() or None)
 
     @starglance.group(name="issues", invoke_without_command=True)
+    @commands.guild_only()
     @checks.admin_or_permissions(manage_guild=True)
     async def starglance_issues(self, ctx: commands.Context, channel: Optional[discord.TextChannel] = None):
         """
@@ -3430,6 +3448,7 @@ class Starglance(commands.Cog):
     # ---------- hosting settings ----------
 
     @starglance.group(name="hosting", invoke_without_command=True)
+    @commands.guild_only()
     @checks.admin_or_permissions(manage_guild=True)
     async def starglance_hosting(self, ctx: commands.Context):
         """Hosting requests: orgs ask for a Starglance hub, staff approve, and Spaceport creates it."""
@@ -3667,6 +3686,7 @@ class Starglance(commands.Cog):
 
     async def link_owner(self, guild: discord.Guild, slug: str, member, *, message=None) -> str:
         """Make a member responsible for a hub, also one on Spaceport that had no owner. Returns the line to show."""
+        await self._sync_hub(guild, slug)   # (staff may have just let the bot manage it)
         if await self._hub(guild, slug) is None and not getattr(member, "bot", False) and guild.get_member(member.id):
             client = await self.spaceport()
             if client is None:
@@ -3715,6 +3735,7 @@ class Starglance(commands.Cog):
     # ---------- hub settings ----------
 
     @starglance.group(name="hub", invoke_without_command=True)
+    @commands.guild_only()
     @checks.admin_or_permissions(manage_guild=True)
     async def starglance_hub(self, ctx: commands.Context):
         """Connect this server to your org's Starglance hub: op cards, reminders, `[p]fleet` and fleet alerts."""

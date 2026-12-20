@@ -97,7 +97,7 @@ Where it's offered, an org can ask for its own Starglance hub, hosted on our ser
 
 Whoever asked is the person we contact about the hub, and needs to **stay in the Discord server**. If they leave, the hub is turned off after a day (its data is kept). Coming back turns it on again. If someone else in your org should take over, ask staff to change it first. When staff message you about your hub, press **Reply** to answer.
 
-**Looking after your hub:** press **My hub** in the hosting channel, or use `!starglance myhub` (ButlerBot answers by DM). It shows your hub's version and whether a newer one is out, with these buttons:
+**Looking after your hub:** press **My hub** in the hosting channel, or use `!starglance myhub`, in the server or in a DM with ButlerBot (it answers by DM). It shows your hub's version and whether a newer one is out, with these buttons:
 
 - **Restart**, if something on it is stuck. Everyone drops for a few seconds and reconnects by themselves.
 - **Update**, when there's a newer release. The hub is backed up first, and is offline for up to a minute.

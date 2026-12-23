@@ -110,7 +110,8 @@ Claude AI settings and usage.
 
 **Who:** mods, or anyone with the manage channels permission
 
-Pick the model for this channel's shared conversation and its AI threads. Use `reset` for the default.
+Pick the model for this channel's shared conversation and its AI threads, like `sonnet` (always the newest
+Sonnet) or `sonnet 5.5`. Use `reset` for the default.
 
 <a id="claude-defaultpersona"></a>
 ### !claude defaultpersona
@@ -168,7 +169,8 @@ Mods, admins, and the bot owner are exempt. Resets at midnight UTC.
 
 **Who:** everyone
 
-List the available Claude models and their prices.
+List the Claude models you can pick and their prices. New releases show up by themselves: `sonnet`, `opus` and
+`haiku` always mean the newest of each.
 
 <a id="claude-persona"></a>
 ### !claude persona

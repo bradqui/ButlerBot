@@ -221,7 +221,7 @@ async def main():
 
     msg = await run(alex, "!claude models")
     text = card_text(msg)
-    check(is_clean_card(msg) and text.startswith("### 🤖 AI models\n**Sonnet 5.5**\n-# `sonnet` · $2 in, $10 out")
+    check(is_clean_card(msg) and "**Sonnet 5.6**\n-# `sonnet` · $2 in, $10 out" in text and "**Sonnet 5.5**\n-# `sonnet-5.5`" in text
           and "\n-# Channel managers pick from the allowed ones with !claude channelmodel" in text, text)
 
     # usage: own, someone else's (staff), the server's (staff)

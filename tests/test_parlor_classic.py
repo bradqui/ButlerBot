@@ -536,7 +536,7 @@ async def main():
         return Client()
     cc._get_client = get_client
     text, err = await cc.complete(member, guild2.channel, system="Do the thing.", messages=[{"role": "user", "content": "hi"}])
-    check(text == "Hello there" and err is None and seen[-1]["model"] == "claude-sonnet-5-5"
+    check(text == "Hello there" and err is None and seen[-1]["model"] == "claude-sonnet-5-6"
           and "personality" in seen[-1]["system"] and seen[-1]["system"].endswith("Do the thing."), seen[-1]["system"][:80])
     text, err = await cc.complete(member, guild2.channel, system="x", messages=[{"role": "user", "content": "hi"}],
                                   fast=True, persona=False)

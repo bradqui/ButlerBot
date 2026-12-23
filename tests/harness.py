@@ -93,6 +93,7 @@ class FakeConfig:
     def guild(self, g): return self._scope("guild", g.id)
     def guild_from_id(self, gid): return self._scope("guild", gid)
     def channel(self, c): return self._scope("channel", c.id)
+    def channel_from_id(self, cid): return self._scope("channel", cid)
     def user(self, u): return self._scope("user", u.id)
     def user_from_id(self, uid): return self._scope("user", uid)
     def member(self, m): return self._scope("member", (m.guild.id, m.id))

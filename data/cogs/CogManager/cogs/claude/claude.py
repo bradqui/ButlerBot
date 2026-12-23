@@ -12,7 +12,7 @@ import time
 import zipfile
 from collections import OrderedDict
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -55,19 +55,103 @@ class ModelInfo:
     cache_write: float  # $ per 1M input tokens written to cache (5 min TTL)
     web_search: bool    # supports the web_search_20260209 server tool
     fallback: bool      # supports server-side `fallbacks: "default"` on refusals
+    assumed: bool = False   # a newer model than this table knows: priced like its family's newest one here
 
 
-MODELS: Dict[str, ModelInfo] = {
-    "claude-sonnet-5-5": ModelInfo("Sonnet 5.5", 2.00, 10.00, 0.20, 2.50, True, True),
+# Prices checked against https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-22. Anthropic's model
+# list (refresh_models) adds newer releases by itself, priced like the newest one of their family here.
+KNOWN_MODELS: Dict[str, ModelInfo] = {
+    "claude-sonnet-5-6": ModelInfo("Sonnet 5.6", 2.00, 10.00, 0.10, 2.50, True, True),
+    "claude-sonnet-5-5": ModelInfo("Sonnet 5.5", 2.00, 10.00, 0.10, 2.50, True, True),
+    "claude-opus-5-6": ModelInfo("Opus 5.6", 4.00, 20.00, 0.20, 5.00, True, True),
     "claude-opus-5-5": ModelInfo("Opus 5.5", 4.00, 20.00, 0.20, 5.00, True, True),
     "claude-haiku-5-5": ModelInfo("Haiku 5.5", 0.10, 0.50, 0.01, 0.125, False, False),
 }
-MODEL_ALIASES = {
-    "sonnet": "claude-sonnet-5-5",
-    "opus": "claude-opus-5-5",
-    "haiku": "claude-haiku-5-5",
-}
-DEFAULT_MODEL = "claude-sonnet-5-5"
+MODELS: Dict[str, ModelInfo] = dict(KNOWN_MODELS)   # what can be picked now: refreshed in place by refresh_models
+# A family name stands for its newest model, so a setting of `sonnet` moves to each new Sonnet by itself.
+FAMILIES = ("sonnet", "opus", "haiku")
+MODEL_ALIASES = {family: family for family in FAMILIES}
+MODEL_ID_RE = re.compile(r"^claude-(opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?$")   # no dated IDs
+MODEL_CHECK_SECONDS = 6 * 3600
+DEFAULT_MODEL = "sonnet"
+FOLLOWED_IDS = {"claude-sonnet-5-5": "sonnet", "claude-opus-5-5": "opus", "claude-haiku-5-5": "haiku"}
+"""The newest models when settings could only name one: those settings follow each family's newest from now on."""
+
+
+def model_version(model_id: str) -> Optional[Tuple[str, Tuple[int, int]]]:
+    """("sonnet", (5, 6)) for claude-sonnet-5-6; None for anything else."""
+    m = MODEL_ID_RE.match(model_id or "")
+    return (m[1], (int(m[2]), int(m[3] or 0))) if m else None
+
+
+def newest_model(family: str) -> Optional[str]:
+    versions = [(v[1], mid) for mid in MODELS if (v := model_version(mid)) and v[0] == family]
+    return max(versions)[1] if versions else None
+
+
+def model_id(choice: Optional[str]) -> Optional[str]:
+    """The model a setting means today: a family's newest, or that model while it's offered."""
+    if choice in FAMILIES:
+        return newest_model(choice)
+    return choice if choice in MODELS else None
+
+
+def short_name(model: str) -> str:
+    """What people type for a model: `sonnet` for the newest Sonnet, else `sonnet-5.5`."""
+    version = model_version(model)
+    if version is None:
+        return model
+    family, (major, minor) = version
+    return family if newest_model(family) == model else f"{family}-{major}" + (f".{minor}" if minor else "")
+
+
+def parse_model(text: str) -> Optional[str]:
+    """A setting from what someone typed: `sonnet`, `sonnet 5.6`, `sonnet-5.6` or `claude-sonnet-5-6`. None if
+    there's no such model now."""
+    text = re.sub(r"[\s_]+", "-", " ".join((text or "").lower().split()))
+    text = re.sub(r"^claude-", "", text)
+    if text in FAMILIES:
+        return text
+    m = re.fullmatch(r"(opus|sonnet|haiku)-?(\d+)(?:[.-](\d{1,2}))?", text)
+    if m is None:
+        return None
+    model = f"claude-{m[1]}-{m[2]}" + (f"-{m[3]}" if m[3] and m[3] != "0" else "")
+    return model if model in MODELS else None
+
+
+def _field(obj, *path):
+    """A field of an API object, whether this SDK release types it or keeps it as a plain dict."""
+    for key in path:
+        if obj is None:
+            return None
+        obj = obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+    return obj
+
+
+def models_from_list(listed: List[Tuple[str, Optional[str], Optional[bool]]]) -> Dict[str, ModelInfo]:
+    """
+    What can be picked, from Anthropic's list of (id, display name, supports effort): the known models it still
+    offers, plus any newer Sonnet, Opus or Haiku than this table knows, priced like the newest known one of its family
+    (marked `assumed`). Older models than the newest known one aren't offered. Ordered by family, newest first.
+    """
+    newest = {}
+    for mid in KNOWN_MODELS:
+        family, version = model_version(mid)
+        if version > newest.get(family, ((0, 0), None))[0]:
+            newest[family] = (version, mid)
+    listed_ids = {mid for mid, _, _ in listed}
+    found = {mid: info for mid, info in KNOWN_MODELS.items() if mid in listed_ids}
+    for mid, name, effort in listed:
+        version = model_version(mid)
+        if mid in found or version is None or version[0] not in newest or effort is False:
+            continue   # (every request sets an effort)
+        if version[1] > newest[version[0]][0]:
+            template = KNOWN_MODELS[newest[version[0]][1]]
+            family, (major, minor) = version
+            found[mid] = replace(template, name=re.sub(r"^Claude ", "", name or "")
+                                 or f"{family.title()} {major}" + (f".{minor}" if minor else ""), assumed=True)
+    return dict(sorted(found.items(), key=lambda kv: (FAMILIES.index(model_version(kv[0])[0]),
+                                                      tuple(-n for n in model_version(kv[0])[1]))))
 WEB_SEARCH_COST = 0.01  # $10 per 1,000 searches
 EFFORT_LEVELS = ("low", "medium", "high")
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -181,7 +265,7 @@ IMAGE_TOOL = {
 
 # The AI chat is also the guide to the bot (`[p]butler` is the same conversation as `[p]ai`). Its system prompt
 # lists what the bot can do; the bot_commands tool returns the exact commands when a question needs them.
-DEFAULT_GUIDE_MODEL = "claude-haiku-5-5"   # the quick model: typo suggestions and other cogs' fast calls
+DEFAULT_GUIDE_MODEL = "haiku"   # the quick model: typo suggestions and other cogs' fast calls
 GUIDE_HELP_CHARS = 600      # help text kept per command in the reference
 GUIDE_SILENT = "[silent]"   # the answer when a reply to one of the bot's messages wasn't meant for it
 GUIDE_NO_COMMAND = "[no-command]"   # the flag when no command does what was asked (logged for admins)
@@ -500,7 +584,8 @@ class ClaudeChat(commands.Cog):
         self.config = Config.get_conf(self, identifier=5528341907, force_registration=True)
         self.config.register_global(
             default_model=DEFAULT_MODEL,
-            allowed_models=list(MODELS.keys()),
+            allowed_models=list(FAMILIES),
+            follows_newest=False,   # FOLLOWED_IDS has been applied to the saved settings
             effort="low",
             max_history=30,      # messages (user + assistant) kept per conversation
             idle_minutes=60,     # conversation resets after this much inactivity
@@ -529,12 +614,62 @@ class ClaudeChat(commands.Cog):
         self._answers: "OrderedDict[int, Tuple[str, Optional[int], int]]" = OrderedDict()
         self._threads: set = set()
         self._tasks: set = set()
+        self._models_at, self._models_problem = float("-inf"), None
         self._reply_cooldown = commands.CooldownMapping.from_cooldown(1, 4, commands.BucketType.user)
         self._title_searcher = 0  # index into TITLE_SEARCHERS of the first option that worked
         self._link_reader = 0     # same for LINK_READERS
 
     async def cog_load(self):
         self._threads = set(await self.config.registered_threads())
+        await self._follow_newest()
+        task = asyncio.create_task(self._model_loop())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    # ---------- which models there are ----------
+
+    async def _follow_newest(self):
+        """Once: settings that named the newest model of a family (all there was) follow that family from now on."""
+        if await self.config.follows_newest():
+            return
+        for setting in (self.config.default_model, self.config.guide_model):
+            if await setting() in FOLLOWED_IDS:
+                await setting.set(FOLLOWED_IDS[await setting()])
+        async with self.config.allowed_models() as allowed:
+            allowed[:] = list(dict.fromkeys(FOLLOWED_IDS.get(m, m) for m in allowed))
+        for channel_id, data in (await self.config.all_channels()).items():
+            if data.get("model") in FOLLOWED_IDS:
+                await self.config.channel_from_id(channel_id).model.set(FOLLOWED_IDS[data["model"]])
+        await self.config.follows_newest.set(True)
+
+    async def _model_loop(self):
+        while True:
+            await self.refresh_models(force=True)
+            await asyncio.sleep(MODEL_CHECK_SECONDS)
+
+    async def refresh_models(self, *, force: bool = False) -> Optional[str]:
+        """Read Anthropic's list of models, at most every MODEL_CHECK_SECONDS unless forced. Returns why it couldn't
+        (then the models known before stay), or None."""
+        if not force and time.monotonic() - self._models_at < MODEL_CHECK_SECONDS:
+            return self._models_problem
+        self._models_at = time.monotonic()
+        client = await self._get_client()
+        problem = "I couldn't read Anthropic's list of models just now, so this shows the ones I know."
+        if client is not None:
+            try:
+                listed = []
+                async for m in client.models.list(limit=100):
+                    listed.append((str(_field(m, "id") or ""), _field(m, "display_name"),
+                                   _field(m, "capabilities", "effort", "supported")))
+                found = models_from_list(listed)
+                if found:
+                    MODELS.clear()
+                    MODELS.update(found)
+                    problem = None
+            except Exception as e:   # (an older SDK, the network, the key: keep what we have)
+                log.warning("Couldn't read the list of models: %s", e)
+        self._models_problem = problem
+        return problem
 
     async def cog_unload(self):
         for task in self._tasks:
@@ -571,13 +706,21 @@ class ClaudeChat(commands.Cog):
         return "!"
 
     def _resolve_model(self, name: str) -> Optional[str]:
-        name = name.lower().strip()
-        model = MODEL_ALIASES.get(name, name)
-        return model if model in MODELS else None
+        return parse_model(name)
 
-    def _model_label(self, model: Optional[str]) -> str:
-        info = MODELS.get(model)
-        return f"{info.name} (`{model}`)" if info else f"`{model}`"
+    @staticmethod
+    def _model_label(choice: Optional[str]) -> str:
+        if choice in FAMILIES:
+            info = MODELS.get(model_id(choice))
+            return f"Newest {choice.title()}" + (f" (now {info.name})" if info else "")
+        info = MODELS.get(choice)
+        return f"{info.name} (`{choice}`)" if info else f"`{choice}`"
+
+    @staticmethod
+    def _is_allowed(choice: str, allowed: List[str]) -> bool:
+        """Allowed by name, or as the same model as an allowed one (`sonnet` and the newest Sonnet's ID)."""
+        return choice in allowed or (model_id(choice) is not None and any(model_id(a) == model_id(choice)
+                                                                           for a in allowed))
 
     def _session_key(self, ctx: commands.Context) -> str:
         return self._channel_key(ctx.channel)
@@ -612,8 +755,8 @@ class ClaudeChat(commands.Cog):
     async def _model_for(self, key: str, author: discord.Member, channel) -> str:
         if isinstance(channel, discord.Thread) and channel.parent is not None:
             channel = channel.parent
-        model = await self.config.channel(channel).model() or await self.config.default_model()
-        return model if model in MODELS else DEFAULT_MODEL
+        return (model_id(await self.config.channel(channel).model()) or model_id(await self.config.default_model())
+                or model_id(DEFAULT_MODEL) or next(iter(MODELS)))
 
     async def _is_exempt(self, member: discord.Member) -> bool:
         return (
@@ -659,7 +802,8 @@ class ClaudeChat(commands.Cog):
 
     def _usage_from(self, response, requested_model: str) -> dict:
         usage = response.usage
-        info = MODELS.get(response.model) or MODELS[requested_model]
+        info = MODELS.get(response.model) or MODELS.get(requested_model) or KNOWN_MODELS.get(requested_model) \
+            or KNOWN_MODELS["claude-sonnet-5-6"]   # (a refusal fallback, or one that's just gone: a fair guess)
         inp = usage.input_tokens or 0
         out = usage.output_tokens or 0
         cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
@@ -1180,11 +1324,18 @@ class ClaudeChat(commands.Cog):
         blocks = []
         totals = dict(EMPTY_USAGE)
         response = None
-        lookup_rounds = 0
-        for _ in range(MAX_PAUSE_CONTINUATIONS + max_rounds + 1):
+        lookup_rounds = schema_retries = 0
+        for _ in range(MAX_PAUSE_CONTINUATIONS + max_rounds + 2):
             response = await client.beta.messages.create(messages=messages, **kwargs)
             for k, v in self._usage_from(response, model).items():
                 totals[k] += v
+            if response.stop_reason == "schema_enforcement_failed":
+                # A strict tool's call didn't match its schema (Sonnet and Opus 5.6): none of it can be used, and
+                # asking again usually works.
+                schema_retries += 1
+                if schema_retries > 1:
+                    break
+                continue
             blocks.extend(response.content)
             if response.stop_reason == "pause_turn":
                 # A long web search paused the turn; send it back so Claude can finish.
@@ -1203,8 +1354,8 @@ class ClaudeChat(commands.Cog):
         await self._record_usage(member, totals)
 
         turn = Turn(stop_reason=response.stop_reason)
-        if response.stop_reason == "refusal":
-            return turn
+        if response.stop_reason in ("refusal", "schema_enforcement_failed"):
+            return turn   # (no text: the caller says it couldn't answer)
         # Looking up commands or server data, or running commands, makes it a question about the bot.
         turn.about_bot = any(b.type == "tool_use" and b.name not in counted
                              and (b.name in answered_here or b.name == GUIDE_ACTION_TOOL["name"]) for b in blocks)
@@ -1793,6 +1944,8 @@ class ClaudeChat(commands.Cog):
             messages = messages + [{"role": "assistant", "content": response.content}]
         totals["requests"] = 1
         await self._record_usage(member, totals)
+        if response.stop_reason != "tool_use":   # (a call cut off, or not matching its schema, isn't an answer)
+            return None
         for block in response.content:
             if block.type == "tool_use" and block.name == TITLE_TOOL["name"] and isinstance(block.input, dict):
                 title = str(block.input.get("title") or "").strip()
@@ -1827,10 +1980,10 @@ class ClaudeChat(commands.Cog):
             if limit:
                 return None, self.limit_text(limit)
         if fast:
-            model = await self.config.guide_model()
+            model = model_id(await self.config.guide_model()) or model_id(DEFAULT_GUIDE_MODEL)
         else:
             model = await self._model_for(f"CHANNEL_{channel.id}", member, channel)
-        model = model if model in MODELS else DEFAULT_MODEL
+        model = model_id(model) or model_id(DEFAULT_MODEL)
         if persona:
             system = (f'You are {guild.me.display_name}, a bot in the Discord server "{guild.name}".\n'
                       f"Your personality (set by the server's admins):\n{await self._persona(guild)}\n\n{system}")
@@ -1948,9 +2101,7 @@ class ClaudeChat(commands.Cog):
         guild, member = message.guild, message.author
         prefix = await self._prefix(guild)
         level = await self._permission_level(member)
-        model = await self.config.guide_model()
-        if model not in MODELS:
-            model = DEFAULT_GUIDE_MODEL
+        model = model_id(await self.config.guide_model()) or model_id(DEFAULT_GUIDE_MODEL) or model_id(DEFAULT_MODEL)
         catalog = await self._command_catalog(guild, prefix, include_owner=level.startswith("bot owner"))
         system = (f"You help people who mistype commands for {guild.me.display_name}, a Discord bot. In usages, "
                   "<angle brackets> are required and [square brackets] are optional.\n\n# Command reference\n\n"
@@ -2289,34 +2440,41 @@ class ClaudeChat(commands.Cog):
 
     @claude.command(name="models")
     async def claude_models(self, ctx: commands.Context):
-        """List the available Claude models and their prices."""
+        """
+        List the Claude models you can pick and their prices. New releases show up by themselves: `sonnet`, `opus` and
+        `haiku` always mean the newest of each.
+        """
+        problem = await self.refresh_models()
         allowed = await self.config.allowed_models()
-        default = await self.config.default_model()
-        alias_for = {v: k for k, v in MODEL_ALIASES.items()}
+        default = model_id(await self.config.default_model())
         rows = []
         for model, info in MODELS.items():
-            # The model, then its alias, prices and status underneath.
-            detail = [f"`{alias_for.get(model, model)}`",
-                      f"${info.input:g} in, ${info.output:g} out per 1M tokens",
-                      "allowed" if model in allowed else "not allowed"]
+            # The model, then its name to type, prices and status underneath.
+            detail = [f"`{short_name(model)}`",
+                      f"${info.input:g} in, ${info.output:g} out per 1M tokens" + (" (assumed)" if info.assumed else ""),
+                      "allowed" if self._is_allowed(model, allowed) else "not allowed"]
             if model == default:
                 detail.append("default")
             if not info.web_search:
                 detail.append("no web search")
             rows.append(ui.row(f"**{info.name}**", " · ".join(detail)))
-        await ui.Board("🤖 AI models", rows, color=ui.BRAND,
+        await ui.Board("🤖 AI models", rows, color=ui.BRAND, header=ui.line(ui.WARN, problem) if problem else None,
                        footer=f"Channel managers pick from the allowed ones with {ctx.clean_prefix}claude channelmodel").send(ctx)
 
     @claude.command(name="channelmodel")
     @checks.mod_or_permissions(manage_channels=True)
-    async def claude_channelmodel(self, ctx: commands.Context, model: str):
-        """Pick the model for this channel's shared conversation and its AI threads. Use `reset` for the default."""
+    async def claude_channelmodel(self, ctx: commands.Context, *, model: str):
+        """
+        Pick the model for this channel's shared conversation and its AI threads, like `sonnet` (always the newest
+        Sonnet) or `sonnet 5.5`. Use `reset` for the default.
+        """
         channel = ctx.channel.parent if isinstance(ctx.channel, discord.Thread) and ctx.channel.parent else ctx.channel
         if model.lower() == "reset":
             await self.config.channel(channel).model.set(None)
             return await ctx.send(f"✅ {channel.mention} now uses the default model.")
+        await self.refresh_models()
         resolved = self._resolve_model(model)
-        if resolved is None or resolved not in await self.config.allowed_models():
+        if resolved is None or not self._is_allowed(resolved, await self.config.allowed_models()):
             return await ctx.send(ui.line(ui.FAIL, "That model isn't available.",
                                           f"`{ctx.clean_prefix}claude models` lists the allowed ones."))
         await self.config.channel(channel).model.set(resolved)
@@ -2324,8 +2482,9 @@ class ClaudeChat(commands.Cog):
 
     @claude.command(name="defaultmodel")
     @checks.is_owner()
-    async def claude_defaultmodel(self, ctx: commands.Context, model: str):
-        """Set the bot-wide default model."""
+    async def claude_defaultmodel(self, ctx: commands.Context, *, model: str):
+        """Set the bot-wide default model: `sonnet` (always the newest Sonnet), or one like `sonnet 5.5`."""
+        await self.refresh_models()
         resolved = self._resolve_model(model)
         if resolved is None:
             return await ctx.send(f"❌ Unknown model. See `{ctx.clean_prefix}claude models`.")
@@ -2334,8 +2493,9 @@ class ClaudeChat(commands.Cog):
 
     @claude.command(name="allowmodel")
     @checks.is_owner()
-    async def claude_allowmodel(self, ctx: commands.Context, model: str):
-        """Let channel managers choose a model for their channels."""
+    async def claude_allowmodel(self, ctx: commands.Context, *, model: str):
+        """Let channel managers choose a model for their channels: `opus` (always the newest Opus), or `opus 5.5`."""
+        await self.refresh_models()
         resolved = self._resolve_model(model)
         if resolved is None:
             return await ctx.send(f"❌ Unknown model. See `{ctx.clean_prefix}claude models`.")
@@ -2346,7 +2506,7 @@ class ClaudeChat(commands.Cog):
 
     @claude.command(name="disallowmodel")
     @checks.is_owner()
-    async def claude_disallowmodel(self, ctx: commands.Context, model: str):
+    async def claude_disallowmodel(self, ctx: commands.Context, *, model: str):
         """
         Stop a model from being chosen.
 
@@ -2359,9 +2519,9 @@ class ClaudeChat(commands.Cog):
                                           hint=f"Use one of {names}, or a full model ID from "
                                                f"`{ctx.clean_prefix}claude models`."))
         async with self.config.allowed_models() as allowed:
-            was_allowed = resolved in allowed
-            if was_allowed:
-                allowed.remove(resolved)
+            same = [a for a in allowed if a == resolved or (model_id(a) and model_id(a) == model_id(resolved))]
+            was_allowed = bool(same)
+            allowed[:] = [a for a in allowed if a not in same]
         if not was_allowed:
             return await ctx.send(ui.line(ui.WARN, f"{self._model_label(resolved)} already can't be chosen."))
         await ctx.send(ui.line(ui.DONE, f"{self._model_label(resolved)} can no longer be chosen.",
@@ -2433,11 +2593,12 @@ class ClaudeChat(commands.Cog):
 
     @claude.command(name="quickmodel", aliases=["guidemodel", "butlermodel"])
     @checks.is_owner()
-    async def claude_guidemodel(self, ctx: commands.Context, model: str):
+    async def claude_guidemodel(self, ctx: commands.Context, *, model: str):
         """
         Set the quick model, used for small jobs: suggesting the right command after a typo, and other features'
         quick calls (catch-up summaries, trivia and adventure checks). Haiku is cheap and plenty for these.
         """
+        await self.refresh_models()
         resolved = self._resolve_model(model)
         if resolved is None:
             return await ctx.send(f"❌ Unknown model. See `{ctx.clean_prefix}claude models`.")

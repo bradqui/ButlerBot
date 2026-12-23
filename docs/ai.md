@@ -141,7 +141,7 @@ ButlerBot comes with its own personality: a slightly put-upon robot butler who r
 > - `usage [member]`: the server's totals and every member's usage, or one member's usage, shown where you ask
 > - `resetusage`
 >
-> **Mods:** `!claude channelmodel <model|reset>` picks the model for a channel and its threads.
+> **Mods:** `!claude channelmodel <model|reset>` picks the model for a channel and its threads. `sonnet`, `opus` and `haiku` always mean the newest of each, so a channel set to `sonnet` moves to a new Sonnet by itself; `sonnet 5.5` stays on that one. `!claude models` lists what can be picked, read from Anthropic's own list, so a new release shows up without a bot update (its price is assumed to match the one before until the bot's table knows it).
 >
 > **Gemini:** `!gemini channelmodel` sets a channel's image model; see `!gemini list` and `!gemini settings`. Use `image`, `3image` or a name from `!gemini list`; other names are turned down.
 >

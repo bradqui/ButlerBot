@@ -154,9 +154,9 @@ async def main():
 
     out = await run(brad, "!claude disallowmodel gpt5")
     check(out.startswith("❓") and "`sonnet`" in out and "`haiku`" in out
-          and "claude-sonnet-5-5" in await cc.config.allowed_models(), out)
+          and "sonnet" in await cc.config.allowed_models(), out)
     out = await run(brad, "!claude disallowmodel opus")
-    check(out.startswith("✅") and "claude-opus-5-5" not in await cc.config.allowed_models(), out)
+    check(out.startswith("✅") and "opus" not in await cc.config.allowed_models(), out)
     out = await run(brad, "!claude disallowmodel opus")
     check(out.startswith("⚠️") and "already" in out, out)
     out = await run(alex, "!ai reset")
@@ -166,9 +166,10 @@ async def main():
     check(out.startswith("✅ The Anthropic API key is set.") and "\n-# " in out, out)
     await run(brad, "!claude models")
     out = card_text(channel.sent[-1])
-    check("🚫" not in out and "**Opus 5.5**\n-# `opus` · $4 in, $20 out per 1M tokens · not allowed" in out
-          and "**Sonnet 5.5**\n-# `sonnet` · $2 in, $10 out per 1M tokens · allowed · default" in out
-          and "no web search" in out and out.count("\n-# ") == 4, out)
+    check("🚫" not in out and "**Opus 5.6**\n-# `opus` · $4 in, $20 out per 1M tokens · not allowed" in out
+          and "**Opus 5.5**\n-# `opus-5.5` · $4 in, $20 out per 1M tokens · not allowed" in out
+          and "**Sonnet 5.6**\n-# `sonnet` · $2 in, $10 out per 1M tokens · allowed · default" in out
+          and "no web search" in out and out.count("\n-# ") == 6, out)
     ctx = await bot.get_context(FakeMessage(channel, "!claude usage", author=alex))
     await cc.claude_usage.callback(cc, ctx, brad)
     out = channel.sent[-1].content
